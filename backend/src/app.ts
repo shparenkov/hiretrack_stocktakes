@@ -5,6 +5,7 @@ import path from 'path';
 import { clientLinksRouter } from './routes/client-links';
 import { crewBookingsRouter } from './routes/crew-bookings';
 import { ticketsRouter } from './routes/tickets';
+import { workflowsRouter } from './routes/workflows';
 import { installCrewBookingsPinAuth } from './services/crew-bookings-pin-auth';
 import {
   renderBitrixTicketsAppShell,
@@ -59,6 +60,13 @@ export function createApp() {
     res.sendFile(path.join(clientLinksFrontendPath, 'index.html'));
   });
   app.use('/client-links', express.static(clientLinksFrontendPath, { index: false, redirect: false }));
+
+  app.use('/api/workflows', workflowsRouter);
+  const workflowsFrontendPath = path.resolve(process.cwd(), 'frontend-workflows');
+  app.get('/workflows/', (_req, res) => {
+    res.sendFile(path.join(workflowsFrontendPath, 'index.html'));
+  });
+  app.use('/workflows', express.static(workflowsFrontendPath, { index: false, redirect: false }));
 
   app.all(['/bitrix/tickets/app', '/bitrix/tickets/install'], (_req, res) => {
     const uiPath = '/bitrix/tickets/ui/';

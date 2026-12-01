@@ -62,6 +62,11 @@ export function renderHiretrackPortalPage(): string {
         <div class="section-body"><h2>Клиенты и Битрикс</h2><p>Сопоставление клиентов HireTrack с заказчиками Битрикса для сделок.</p><div class="facts"><span>Клиент, площадка, плательщик</span><span>Несколько юрлиц на клиента</span><span>Ничего не пишет в HireTrack и Битрикс</span></div></div>
         <span class="open">Открыть сопоставление →</span>
       </a>
+      <a class="section" href="/workflows/">
+        <div class="section-head"><strong>Workflows</strong><span class="code">CHECKS</span></div>
+        <div class="section-body"><h2>Воркфлоу проверок</h2><p>Просмотр шагов и ветвлений воркфлоу HireTrack NX графом.</p><div class="facts"><span>Этапы, вопросы, ветки по баллам</span><span>Действия (QBE) на этапах</span><span>Только просмотр, ничего не пишет</span></div></div>
+        <span class="open">Открыть воркфлоу →</span>
+      </a>
     </div>
   </main>
 </body>
