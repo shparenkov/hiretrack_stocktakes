@@ -437,3 +437,237 @@ select {
     max-height: 55%;
   }
 }
+
+/* ---- editor ---- */
+.btn-primary {
+  background: var(--purple);
+  border-color: var(--purple);
+  color: #fff;
+}
+.btn-primary:hover {
+  background: var(--purple-dark);
+  border-color: var(--purple-dark);
+}
+.btn-small {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+.btn-danger {
+  margin-top: 12px;
+  color: var(--red);
+  border-color: var(--red);
+}
+.btn-danger:hover {
+  background: var(--red-light);
+  border-color: var(--red);
+}
+.bar-tools {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.editbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 14px;
+  background: var(--purple-light);
+  border-bottom: 1px solid var(--border);
+}
+.tag-edit {
+  background: var(--purple);
+  color: #fff;
+}
+.issues-btn.has-errors {
+  color: var(--red);
+  border-color: var(--red);
+}
+.issues {
+  list-style: none;
+  margin: 0;
+  padding: 4px 14px;
+  background: #fff;
+  border-bottom: 1px solid var(--border);
+  max-height: 130px;
+  overflow-y: auto;
+}
+.issue {
+  padding: 3px 0;
+  cursor: pointer;
+}
+.issue-error b {
+  color: var(--red);
+}
+.issue-warn b {
+  color: var(--amber);
+}
+.notice {
+  background: #e1f3e6;
+  color: #1d6b3a;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.layout-tools {
+  position: absolute;
+  left: 10px;
+  top: 10px;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: #fff;
+  border: 1px solid var(--border);
+  padding: 3px 8px;
+}
+.panel-edit {
+  width: 380px;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 10px 0;
+}
+.field > span {
+  font-size: 11px;
+  color: var(--muted);
+}
+.field input,
+.field select,
+.edit-questions textarea {
+  width: 100%;
+  max-width: none;
+  border: 1px solid var(--border);
+  background: #fff;
+  color: var(--text);
+  padding: 4px 6px;
+  font: inherit;
+}
+.field-row {
+  display: flex;
+  gap: 16px;
+  margin: 8px 0;
+}
+.check-inline {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.edit-block {
+  margin-top: 14px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+.edit-block h4 {
+  margin: 0 0 6px;
+  font-size: 12px;
+}
+.branch-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.branch-row select {
+  min-width: 0;
+  flex: 1;
+  max-width: none;
+}
+.score-input {
+  width: 56px;
+  border: 1px solid var(--border);
+  padding: 3px 6px;
+  font: inherit;
+}
+.edit-questions {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.edit-questions li {
+  border: 1px solid var(--border);
+  padding: 6px;
+  background: var(--bg-alt);
+}
+.edit-questions .q-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 4px;
+}
+.edit-questions textarea {
+  resize: vertical;
+}
+.q-tools {
+  display: flex;
+  gap: 2px;
+}
+.q-tools .icon-btn {
+  font-size: 15px;
+  padding: 0 4px;
+}
+.q-tools .icon-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+.add-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.add-row select {
+  flex: 1;
+}
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(31, 36, 48, 0.4);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 50;
+}
+.modal {
+  background: #fff;
+  border: 1px solid var(--border);
+  border-top: 3px solid var(--purple);
+  width: min(460px, 94vw);
+  padding: 16px 18px;
+}
+.modal h3 {
+  font-size: 15px;
+  margin-bottom: 10px;
+}
+.radio {
+  display: block;
+  margin: 6px 0;
+}
+.radio.disabled {
+  opacity: 0.55;
+}
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}
+.error-inline {
+  color: var(--red);
+  margin: 6px 0;
+}
+
+.editbar .btn,
+.editbar .tag {
+  white-space: nowrap;
+}
+.edit-hint {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+}

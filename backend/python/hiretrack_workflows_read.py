@@ -154,6 +154,18 @@ def read_template(cursor, template_id):
     }
 
 
+def read_qbe_list(cursor):
+    cursor.execute("SELECT IDX, QBEName, APIKey FROM QBE ORDER BY QBEName")
+    zero = "{00000000-0000-0000-0000-000000000000}"
+    return {
+        "qbe": [
+            {"id": r[0], "name": r[1], "apiKey": str(r[2])}
+            for r in cursor.fetchall()
+            if str(r[2]).upper() not in ("", zero)  # stages can only call a QBE by a real key
+        ]
+    }
+
+
 def main():
     request = json.load(sys.stdin)
     operation = request.get("operation")
@@ -171,6 +183,8 @@ def main():
             result = read_list(cursor)
         elif operation == "workflows-template":
             result = read_template(cursor, int(request.get("templateId")))
+        elif operation == "qbe-list":
+            result = read_qbe_list(cursor)
         else:
             raise ValueError(f"Unsupported workflows read operation: {operation}")
         json.dump({"ok": True, "result": result}, sys.stdout, ensure_ascii=False)

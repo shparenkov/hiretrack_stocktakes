@@ -52,17 +52,17 @@ export interface WorkflowTemplateDetail {
   template: Record<string, unknown>;
 }
 
-function resolveBridgePath() {
-  return path.resolve(process.cwd(), 'backend', 'python', 'hiretrack_workflows_read.py');
+function resolveBridgePath(script: string) {
+  return path.resolve(process.cwd(), 'backend', 'python', script);
 }
 
-function runBridge<T>(request: Record<string, unknown>): Promise<T> {
+function runBridge<T>(request: Record<string, unknown>, script = 'hiretrack_workflows_read.py'): Promise<T> {
   const pythonExecutable = process.env.HIRETRACK_PYTHON || 'python';
   const timeoutMs = Number(process.env.WORKFLOWS_ODBC_TIMEOUT_MS || 90000);
   const responseLimit = Number(process.env.WORKFLOWS_ODBC_RESPONSE_LIMIT || 64_000_000);
 
   return new Promise<T>((resolve, reject) => {
-    const child = spawn(pythonExecutable, [resolveBridgePath()], {
+    const child = spawn(pythonExecutable, [resolveBridgePath(script)], {
       env: process.env,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -140,4 +140,45 @@ export function getWorkflowTemplate(templateId: number, force = false): Promise<
   return cached(`tpl:${templateId}`, force, () =>
     runBridge<WorkflowTemplateDetail>({ operation: 'workflows-template', templateId })
   );
+}
+
+export interface QbeOption {
+  id: number;
+  name: string;
+  apiKey: string;
+}
+
+export function getQbeList(force = false): Promise<{ qbe: QbeOption[] }> {
+  return cached('qbe', force, () => runBridge<{ qbe: QbeOption[] }>({ operation: 'qbe-list' }));
+}
+
+// ---- Write path (editor). Off unless WORKFLOWS_WRITE_ODBC_DSN is set: the
+// bridge takes the DSN from that variable and has no default, so the viewer's
+// read-only DSN can never be written through by accident.
+
+export function workflowsWriteTarget(): string | null {
+  return process.env.WORKFLOWS_WRITE_ODBC_DSN || null;
+}
+
+export interface SaveResult {
+  workflowId: number;
+  templateId: number;
+  size: number;
+  dsn: string;
+}
+
+export async function saveWorkflowTemplate(request: {
+  mode: 'new' | 'update';
+  sourceWorkflowId?: number;
+  templateId?: number;
+  title: string;
+  template: unknown;
+}): Promise<SaveResult> {
+  if (!workflowsWriteTarget()) throw new Error('Запись в HireTrack выключена (WORKFLOWS_WRITE_ODBC_DSN не задан).');
+  const result = await runBridge<SaveResult>(
+    { ...request, operation: request.mode === 'new' ? 'save-new' : 'save-update' },
+    'hiretrack_workflows_write.py'
+  );
+  cache.clear(); // list and templates changed
+  return result;
 }

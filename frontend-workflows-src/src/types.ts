@@ -43,11 +43,15 @@ export interface Question {
   SortOrder: number;
   NextID: string;
   OutputOnly: boolean;
+  SectionID?: string;
+  Bounds?: Section['Bounds'];
   Responses: Response[];
 }
 
 export interface BranchOption {
   ID: string;
+  OwnerID?: string;
+  SortOrder?: number;
   NextID: string;
   TargetScore: number;
   TargetScoreEvaluator: number;
@@ -65,6 +69,7 @@ export interface Section {
   Questions: Question[];
   BranchOptions: BranchOption[];
   QBERunStatus?: string;
+  Bounds?: { Left: number; Top: number; Right: number; Bottom: number; TopLeft: { X: number; Y: number }; BottomRight: { X: number; Y: number } };
 }
 
 export interface TemplateJson {
@@ -79,4 +84,17 @@ export interface TemplateDetail {
   statusName: string;
   modifiedAt: string | null;
   template: TemplateJson;
+}
+
+export interface QbeOption {
+  id: number;
+  name: string;
+  apiKey: string;
+}
+
+export interface SaveResult {
+  workflowId: number;
+  templateId: number;
+  size: number;
+  dsn: string;
 }

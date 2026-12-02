@@ -1,6 +1,7 @@
 import dagre from '@dagrejs/dagre';
 import type { Edge, Node } from '@xyflow/react';
 import type { Question, Section, TemplateJson } from './types';
+import type { Positions } from './model';
 
 const ZERO_GUID = '{00000000-0000-0000-0000-000000000000}';
 export const NODE_WIDTH = 250;
@@ -67,7 +68,8 @@ function branchLabel(section: Section, score: number, evaluator: number): string
   return label;
 }
 
-export function buildGraph(template: TemplateJson): { nodes: Node<StageNodeData>[]; edges: Edge[] } {
+// `positions` overrides the automatic (dagre) layout for the stages it knows.
+export function buildGraph(template: TemplateJson, positions: Positions = {}): { nodes: Node<StageNodeData>[]; edges: Edge[] } {
   const sections = [...template.Sections].sort((a, b) => a.SortOrder - b.SortOrder);
   const byId = new Map(sections.map((s) => [s.ID, s]));
   const edges: Edge[] = [];
@@ -115,7 +117,7 @@ export function buildGraph(template: TemplateJson): { nodes: Node<StageNodeData>
     return {
       id: s.ID,
       type: 'stage',
-      position: { x: p.x - NODE_WIDTH / 2, y: p.y - h / 2 },
+      position: positions[s.ID] ?? { x: p.x - NODE_WIDTH / 2, y: p.y - h / 2 },
       data: { section: s, rows: rowsOf(s), isEnd: !outgoing.has(s.ID) },
     };
   });
