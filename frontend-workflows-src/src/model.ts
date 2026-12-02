@@ -148,10 +148,14 @@ export function removeBranchOption(t: TemplateJson, stageId: string, optionId: s
 
 // Dragging a connection between two stages: a branching stage gets a new option,
 // a linear one gets its single "next" replaced.
-export function connect(t: TemplateJson, source: string, target: string): TemplateJson {
+// The output point it starts from decides what happens: a branch's own point
+// re-targets that branch, the "+" point adds a new one, "next" sets the next stage.
+export function connect(t: TemplateJson, source: string, target: string, handle?: string | null): TemplateJson {
   const s = t.Sections.find((x) => x.ID === source);
   if (!s || source === target) return t;
-  return s.Branch ? addBranchOption(t, source, target) : setNext(t, source, target);
+  if (!s.Branch) return setNext(t, source, target);
+  const option = s.BranchOptions.find((b) => b.ID === handle);
+  return option ? updateBranchOption(t, source, option.ID, { NextID: target }) : addBranchOption(t, source, target);
 }
 
 export function addQuestion(t: TemplateJson, stageId: string, kind: string): TemplateJson {

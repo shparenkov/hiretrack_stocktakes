@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Edge } from '@xyflow/react';
 import { Canvas } from './Canvas';
 import { EditPanel } from './EditPanel';
-import { buildGraph, NODE_WIDTH, questionKind, sortedQuestions } from './graph';
+import { buildGraph, GRID, NODE_WIDTH, questionKind, sortedQuestions } from './graph';
 import {
   addStage,
   applyPositions,
@@ -177,6 +177,8 @@ export function App() {
   const [layoutTick, setLayoutTick] = useState(0); // bumps to re-fit the view after a layout reset
   const [reloadTick, setReloadTick] = useState(0);
   const [showIssues, setShowIssues] = useState(false);
+  const [snap, setSnap] = useState(true);
+  const [selectedEdge, setSelectedEdge] = useState<Edge | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveOpen, setSaveOpen] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -311,7 +313,10 @@ export function App() {
     const pos = currentPositions();
     const xs = Object.values(pos).map((p) => p.x);
     const ys = Object.values(pos).map((p) => p.y);
-    const at = { x: (xs.length ? Math.max(...xs) : 0) + NODE_WIDTH + 80, y: ys.length ? Math.min(...ys) : 0 };
+    const at = {
+      x: Math.round(((xs.length ? Math.max(...xs) : 0) + NODE_WIDTH + 80) / GRID) * GRID,
+      y: Math.round((ys.length ? Math.min(...ys) : 0) / GRID) * GRID,
+    };
     const { template: next, id } = addStage(draft, 'Новый этап', at);
     setPositions({ ...pos, [id]: at });
     change(next);
@@ -324,8 +329,8 @@ export function App() {
     change(deleteStage(draft, id));
     setSelectedId(null);
   };
-  const onConnect = (source: string, target: string) => {
-    if (draft) change(connect(draft, source, target));
+  const onConnect = (source: string, target: string, handle: string | null) => {
+    if (draft) change(connect(draft, source, target, handle));
   };
   const onEdgesDelete = (edges: Edge[]) => {
     if (!draft) return;
@@ -335,11 +340,34 @@ export function App() {
       else next = setNext(next, e.source, ZERO_GUID);
     }
     change(next);
+    setSelectedEdge(null);
   };
+
+  // Delete / Backspace remove the selected connection (not while typing in a field).
+  // Stages are only removed by their own button.
+  useEffect(() => {
+    if (!editing || !selectedEdge) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Delete' && ev.key !== 'Backspace') return;
+      const t = ev.target as HTMLElement | null;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+      ev.preventDefault();
+      onEdgesDelete([selectedEdge]);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
 
   const layoutAuto = () => {
     setPositions({});
     setLayoutTick((n) => n + 1);
+  };
+  const alignToGrid = () => {
+    const pos = currentPositions();
+    const aligned: Positions = {};
+    for (const [id, p] of Object.entries(pos)) aligned[id] = { x: Math.round(p.x / GRID) * GRID, y: Math.round(p.y / GRID) * GRID };
+    setPositions(aligned);
+    if (editing) setDirty(true);
   };
   const layoutFromNx = () => {
     if (!template) return;
@@ -486,8 +514,13 @@ export function App() {
               <button className="btn" onClick={onAddStage}>
                 + этап
               </button>
-              <span className="small muted edit-hint">связь: потяните от правой точки этапа к левой точке другого · Delete удаляет выделенную связь</span>
+              <span className="small muted edit-hint" title="Потяните от выходной точки справа к левой точке другого этапа. У ветвления своя точка на каждую ветку, «+» добавляет новую. Delete удаляет выделенную связь.">связь: от выходной точки к левой точке другого этапа</span>
               <span className="spacer" />
+              {selectedEdge && (
+                <button className="btn btn-danger-inline" onClick={() => onEdgesDelete([selectedEdge])}>
+                  Удалить связь
+                </button>
+              )}
               {issues.length > 0 && (
                 <button className={`btn issues-btn${errorCount ? ' has-errors' : ''}`} onClick={() => setShowIssues((v) => !v)}>
                   {errorCount ? `ошибок: ${errorCount}` : ''}
@@ -530,10 +563,12 @@ export function App() {
                 viewKey={`${detail?.id}:${layoutTick}:${editing ? 'e' : 'v'}`}
                 selectedId={selectedId}
                 editing={editing}
+                snap={snap}
                 onSelect={setSelectedId}
                 onMove={onMove}
                 onConnect={onConnect}
                 onEdgesDelete={onEdgesDelete}
+                onEdgeSelect={setSelectedEdge}
               />
             )}
             {graph && (
@@ -544,6 +579,13 @@ export function App() {
                 </button>
                 <button className="btn btn-small" onClick={layoutFromNx} title="Позиции блоков, как они сохранены в NX">
                   как в NX
+                </button>
+                <span className="tools-sep" />
+                <label className="small check-inline">
+                  <input type="checkbox" checked={snap} onChange={(e) => setSnap(e.target.checked)} /> привязка к сетке
+                </label>
+                <button className="btn btn-small" onClick={alignToGrid} title="Подвинуть все блоки к узлам сетки">
+                  выровнять
                 </button>
               </div>
             )}

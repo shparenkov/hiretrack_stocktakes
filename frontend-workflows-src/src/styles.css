@@ -247,7 +247,7 @@ select {
 }
 
 .stage {
-  width: 250px;
+  width: 260px;
   background: #fff;
   border: 1px solid var(--border);
   cursor: pointer;
@@ -670,4 +670,83 @@ select {
   flex: 1;
   min-width: 0;
   font-size: 11px;
+}
+
+.tools-sep {
+  width: 1px;
+  align-self: stretch;
+  background: var(--border);
+  margin: 0 4px;
+}
+.edge-label {
+  position: absolute;
+  pointer-events: none;
+  background: #fff;
+  border: 1px solid var(--border);
+  padding: 0 5px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  color: var(--text);
+  white-space: nowrap;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* output points of different kinds */
+.react-flow__handle.handle-branch {
+  width: 9px;
+  height: 9px;
+  background: var(--purple);
+}
+.react-flow__handle.handle-add {
+  width: 9px;
+  height: 9px;
+  background: #fff;
+  border: 1px dashed var(--purple);
+}
+.react-flow:not(.editing) .handle-add {
+  display: none;
+}
+.react-flow__handle.handle-next {
+  background: #7b8594;
+}
+
+.react-flow__edge.selected .react-flow__edge-path {
+  stroke: var(--red);
+  stroke-width: 2.5;
+}
+.btn-danger-inline {
+  color: var(--red);
+  border-color: var(--red);
+  white-space: nowrap;
+}
+.btn-danger-inline:hover {
+  background: var(--red-light);
+  border-color: var(--red);
+}
+
+/* a selected connection: always red, with or without keyboard focus */
+.react-flow__edge.selected .react-flow__edge-path,
+.react-flow__edge.selected:focus .react-flow__edge-path,
+.react-flow__edge.selected:focus-visible .react-flow__edge-path {
+  stroke: var(--red) !important;
+  stroke-width: 2.5 !important;
+}
+.edge-remove {
+  position: absolute;
+  pointer-events: all;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  line-height: 16px;
+  font-size: 16px;
+  background: #fff;
+  color: var(--red);
+  border: 1px solid var(--red);
+  cursor: pointer;
+}
+.edge-remove:hover {
+  background: var(--red-light);
 }

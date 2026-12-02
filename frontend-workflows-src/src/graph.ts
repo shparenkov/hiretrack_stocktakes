@@ -4,10 +4,20 @@ import type { Question, Section, TemplateJson } from './types';
 import type { Positions } from './model';
 
 const ZERO_GUID = '{00000000-0000-0000-0000-000000000000}';
-export const NODE_WIDTH = 250;
+// Grid step of the canvas. Stage width and every connection point are multiples
+// of it, so with a stage snapped to the grid its points sit on grid lines too.
+export const GRID = 20;
+export const NODE_WIDTH = 260;
 const HEADER_HEIGHT = 40;
 const ROW_HEIGHT = 24;
 const FOOTER_HEIGHT = 8;
+// Every branch of a branching stage has its own output point on the right edge.
+export const HANDLE_TOP = 20;
+export const HANDLE_STEP = GRID;
+// a branching stage must be tall enough for all its output points (+ the "add branch" one)
+export function branchMinHeight(s: Section): number {
+  return s.Branch ? HANDLE_TOP + HANDLE_STEP * (s.BranchOptions.length + 1) + 8 : 0;
+}
 
 export interface StageNodeData extends Record<string, unknown> {
   section: Section;
@@ -79,23 +89,27 @@ export function buildGraph(template: TemplateJson, positions: Positions = {}): {
       edges.push({
         id: `${s.ID}->${s.NextID}`,
         source: s.ID,
+        sourceHandle: 'next',
         target: s.NextID,
-        type: 'smoothstep',
+        type: 'next',
         data: { kind: 'next' },
       });
     }
-    for (const b of s.BranchOptions) {
-      if (b.NextID && b.NextID !== ZERO_GUID && byId.has(b.NextID)) {
-        edges.push({
-          id: `${b.ID}`,
-          source: s.ID,
-          target: b.NextID,
-          type: 'smoothstep',
+    const live = s.BranchOptions.filter((b) => b.NextID && b.NextID !== ZERO_GUID && byId.has(b.NextID));
+    live.forEach((b) => {
+      edges.push({
+        id: `${b.ID}`,
+        source: s.ID,
+        sourceHandle: b.ID,
+        target: b.NextID,
+        type: 'branch',
+        data: {
+          kind: 'branch',
+          score: b.TargetScore,
           label: branchLabel(s, b.TargetScore, b.TargetScoreEvaluator),
-          data: { kind: 'branch', score: b.TargetScore },
-        });
-      }
-    }
+        },
+      });
+    });
   }
 
   const outgoing = new Set(edges.map((e) => e.source));
@@ -104,7 +118,7 @@ export function buildGraph(template: TemplateJson, positions: Positions = {}): {
   g.setGraph({ rankdir: 'LR', nodesep: 36, ranksep: 70, marginx: 20, marginy: 20 });
   g.setDefaultEdgeLabel(() => ({}));
   for (const s of sections) {
-    const h = HEADER_HEIGHT + Math.max(1, s.Questions.length) * ROW_HEIGHT + FOOTER_HEIGHT + (s.qbe ? 26 : 0);
+    const h = Math.max(HEADER_HEIGHT + Math.max(1, s.Questions.length) * ROW_HEIGHT + FOOTER_HEIGHT + (s.qbe ? 26 : 0), branchMinHeight(s));
     dims.set(s.ID, h);
     g.setNode(s.ID, { width: NODE_WIDTH, height: h });
   }
@@ -117,7 +131,10 @@ export function buildGraph(template: TemplateJson, positions: Positions = {}): {
     return {
       id: s.ID,
       type: 'stage',
-      position: positions[s.ID] ?? { x: p.x - NODE_WIDTH / 2, y: p.y - h / 2 },
+      position: positions[s.ID] ?? {
+        x: Math.round((p.x - NODE_WIDTH / 2) / GRID) * GRID,
+        y: Math.round((p.y - h / 2) / GRID) * GRID,
+      },
       data: { section: s, rows: rowsOf(s), isEnd: !outgoing.has(s.ID) },
     };
   });
