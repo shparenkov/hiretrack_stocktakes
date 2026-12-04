@@ -1,9 +1,11 @@
 import json
 import os
 import sys
-from datetime import date
+from datetime import date, datetime
 
 import pyodbc
+
+import crew_heat
 
 # Read-only bridge for the Crew Bookings page. Separate script/DSN from
 # hiretrack_stocktake_read.py on purpose - unrelated tables/queries, and this
@@ -37,24 +39,175 @@ def _candidate_jobs(cursor, window_start, window_end):
     # assigned): the user explicitly wants "any job per the selected date
     # filter, no matter how far in the past or future" - so the window IS
     # the filter now, not an internal cap layered on top of it.
+    #
+    # 2026-12-04: a job ALSO qualifies when any of its CREW days (CrewActivities
+    # .ActivityDate) falls in the window, even if its own dates don't. HireTrack
+    # does not move crew days when a manager later changes the job's dates, so
+    # crew can sit far from the job (job Р7675МСК: job 13-14.12, crew 13-15.11)
+    # and used to be invisible in every normal window. The crew-day lookup is
+    # cheap (ActivityDate is indexed): ~0.02s + ~0.13s for the header->job hop.
+    select_cols = (
+        'JobNo, Job_Ref, Job_Title, Status, "Due Out", "Due Back", xCrewManager, '
+        'Client, "Type", Venue, "Handler", "SalesPerson", CreatedDate'
+    )
     cursor.execute(
-        """
-        SELECT JobNo, Job_Ref, Job_Title, Status, "Due Out", "Due Back", xCrewManager,
-               Client, "Type", Venue, "Handler"
+        f"""
+        SELECT {select_cols}
         FROM JOBS
         WHERE NewCrewing = TRUE
           AND Status IN (1, 2, 3, 4, 6)
           AND "Due Out" <= ?
           AND "Due Back" >= ?
-        ORDER BY "Due Out" ASC
         """,
         window_end,
         window_start,
     )
-    return cursor.fetchall()
+    rows = cursor.fetchall()
+    have = {r[0] for r in rows}
+
+    cursor.execute(
+        "SELECT xArea FROM CrewActivities WHERE ActivityDate >= ? AND ActivityDate <= ?",
+        window_start,
+        window_end,
+    )
+    areas = list({r[0] for r in cursor.fetchall()})
+    crew_job_nos = set()
+    for chunk in _chunks(areas, 40):
+        cursor.execute(
+            f'SELECT XJob FROM Crew_header WHERE Idx IN ({",".join("?" * len(chunk))})', chunk
+        )
+        crew_job_nos.update(r[0] for r in cursor.fetchall())
+    missing = [n for n in crew_job_nos if n not in have]
+    for chunk in _chunks(missing, 40):
+        cursor.execute(
+            f"""
+            SELECT {select_cols}
+            FROM JOBS
+            WHERE NewCrewing = TRUE
+              AND Status IN (1, 2, 3, 4, 6)
+              AND JobNo IN ({",".join("?" * len(chunk))})
+            """,
+            chunk,
+        )
+        rows.extend(cursor.fetchall())
+    rows.sort(key=lambda r: r[4] or datetime.min)
+    return rows
 
 
-def read_crew_list(cursor, window_start, window_end):
+def _chunks(items, size):
+    # Small IN lists only - the engine falls off a cliff on big ones (see
+    # read_crew_list's notes) and is fragile in general.
+    for i in range(0, len(items), size):
+        yield items[i : i + size]
+
+
+# Crew starting/ending this many days or more outside the job's own dates is
+# flagged in the UI (1-2 days of set-up / strike around a job is normal).
+CREW_OUTSIDE_TOLERANCE_DAYS = 3
+
+
+HEAT_HISTORY_FROM = datetime(2023, 1, 1)  # same history window the model was trained on
+
+
+def _heat_scores(cursor, jobs):
+    """Градусник (0-10) for every Запрос/Бронь job in `jobs` - see crew_heat.py.
+
+    Cost (measured live 2026-12-04): one full scan of JOBS (~7k rows, 0.16s)
+    for client track records + one indexed JobLogs lookup per scored job
+    (~7ms each) - deliberately NO IN(...) lists or GROUP BYs (the engine is
+    fragile, see the project notes). Returns {Job_Ref: heat dict}.
+    """
+    model = crew_heat.load_model()
+    now = datetime.now()
+
+    # Warehouse partners are out of the external funnel. Matched in Python
+    # (Company is ~900 rows) so no Cyrillic literal has to travel inside SQL.
+    cursor.execute("SELECT CompanyCounter, CompanyName FROM Company")
+    partners = {
+        r[0] for r in cursor.fetchall() if r[1] and ("Расткин" in r[1] or "Веденичев" in r[1])
+    }
+
+    # Every job since 2023: client track record (won / decided) as of now.
+    cursor.execute(
+        'SELECT JobNo, Status, Client, "Due Out" FROM JOBS WHERE CreatedDate >= ?', HEAT_HISTORY_FROM
+    )
+    history = {}  # client -> list of (JobNo, won 0/1)
+    for r in cursor.fetchall():
+        st, client, due_out = r[1], r[2], r[3]
+        if client is None or client in partners:
+            continue
+        if st in crew_heat.WON_STATUSES:
+            won = 1
+        elif st == -1:
+            won = 0
+        elif st in (1, 2) and due_out is not None and due_out < now:
+            won = 0  # stale Запрос/Бронь counts as lost (user rule 2026-11-28)
+        else:
+            continue  # still open, ignored, internal confirmation, ...
+        history.setdefault(client, []).append((r[0], won))
+
+    # Created dates only for the scored jobs (tiny lookup per job below).
+    out = {}
+    for j in jobs:
+        status = j[3]
+        if status not in (1, 2) or j[4] is None:
+            continue
+        job_no = j[0]
+        created = j[12] or j[4]
+        cursor.execute(
+            'SELECT "ChangeDate","ChangeNarrative","ChangeInfo" FROM JobLogs WHERE xJob = ? AND "ChangedTableName" = \'Jobs\'',
+            job_no,
+        )
+        last_change = created
+        quotes = []
+        for ts, narrative, info in cursor.fetchall():
+            narrative = narrative or ""
+            if narrative.endswith(": STATUS"):
+                if ts and ts <= now and ts > last_change:
+                    last_change = ts
+            elif "NEW QUOTE GENERATED" in narrative and ts and ts <= now:
+                price = None
+                for line in (info or "").splitlines():
+                    line = line.strip()
+                    if line.startswith("New Price = "):
+                        try:
+                            price = float(line[12:])
+                        except ValueError:
+                            pass
+                quotes.append((ts, price))
+        quotes.sort(key=lambda q: q[0])
+        last_price = 0.0
+        for _, p in reversed(quotes):
+            if p:
+                last_price = p
+                break
+        prior = [w for (no, w) in history.get(j[7], []) if no != job_no]
+        due_out, due_back = j[4], j[5]
+        row = {
+            "status": status,
+            "D": (due_out - now).total_seconds() / 86400.0,
+            "age": (now - created).total_seconds() / 86400.0,
+            "since_change": (now - last_change).total_seconds() / 86400.0,
+            "has_q": 1 if quotes else 0,
+            "nq": len(quotes),
+            "since_q": ((now - quotes[-1][0]).total_seconds() / 86400.0) if quotes else 0.0,
+            "price": last_price,
+            "n_prev": len(prior),
+            "w_prev": sum(prior),
+            "dur": ((due_back - due_out).total_seconds() / 86400.0) if due_back else 0.0,
+            "type": j[8],
+        }
+        out[(j[1] or "").strip()] = crew_heat.heat_for(row, model)
+    return out
+
+
+def _build_jobs(cursor, jobs, include_empty=False):
+    # Turns raw JOBS rows (column layout of _candidate_jobs) into the job dicts
+    # the page renders. Shared by the window list (read_crew_list) and the
+    # global search (read_job_search); include_empty=True keeps jobs that have
+    # no crew data at all (search must still find them, the window list hides
+    # them as sale/admin records). Returns (result_jobs, heat_error).
+    #
     # Lightweight job list ONLY - JOBS/Crew_header/CrewActivities, deliberately
     # never CrewPositions/CrewShifts. Confirmed live (2026-08-31): neither
     # CrewPositions.xCrewRequest nor CrewShifts.xPosition has an index, and a
@@ -73,7 +226,6 @@ def read_crew_list(cursor, window_start, window_end):
     # total across HireTrack's history vs. ~80 in a typical current window,
     # and the downstream Crew_header/CrewActivities bulk lookups below scale
     # with however many candidate jobs come out of this function.
-    jobs = _candidate_jobs(cursor, window_start, window_end)
     job_nos = [j.JobNo for j in jobs]
 
     cursor.execute("SELECT Defcon_idx, Defcon_text, SortOrder FROM defcon")
@@ -116,6 +268,20 @@ def read_crew_list(cursor, window_start, window_end):
         )
         managers = {r.NameCounter: display_name(r.SURNAME, r.FORENAME) for r in cursor.fetchall()}
 
+    # JOBS."SalesPerson" = Users.UID (the HireTrack staff account that owns
+    # the project, e.g. "А. Сажин") - NOT a Name2 crew person like
+    # xCrewManager above. Shown in the grid instead of the Crew Boss column
+    # (2026-12-04, user: "вместо крюбос - чей проект"). One tiny key-lookup
+    # query over a ~45-row table.
+    salesperson_ids = list({j[11] for j in jobs if j[11]})
+    salespeople = {}
+    if salesperson_ids:
+        cursor.execute(
+            f'SELECT UID, UserName FROM Users WHERE UID IN ({",".join("?" * len(salesperson_ids))})',
+            salesperson_ids,
+        )
+        salespeople = {r.UID: (r.UserName or "").strip() for r in cursor.fetchall()}
+
     client_ids = list({j[7] for j in jobs if j[7]})
     clients = {}
     if client_ids:
@@ -143,12 +309,14 @@ def read_crew_list(cursor, window_start, window_end):
         )
         venues = {r.IDX: (r.VenueName or "").strip() for r in cursor.fetchall()}
 
-    cursor.execute(
-        "SELECT SURNAME, FORENAME FROM Name2 WHERE CREW = TRUE AND (Archived IS NULL OR Archived = FALSE)"
-    )
-    crew_roster = sorted(
-        {display_name(r.SURNAME, r.FORENAME) for r in cursor.fetchall() if (r.SURNAME or "").strip() or (r.FORENAME or "").strip()}
-    )
+    # Градусник must never take the job list down: any failure just means
+    # "no score" (heat = null in the UI) plus a heatError string for debugging.
+    heat_by_ref = {}
+    heat_error = None
+    try:
+        heat_by_ref = _heat_scores(cursor, jobs)
+    except Exception as exc:  # noqa: BLE001
+        heat_error = "%s: %s" % (type(exc).__name__, exc)
 
     result_jobs = []
     for j in jobs:
@@ -169,21 +337,42 @@ def read_crew_list(cursor, window_start, window_end):
         # filter here (removed 2026-09-10, see _candidate_jobs' docstring):
         # the caller-supplied window is the only date-based filter now, so
         # a window that includes a past date genuinely shows past jobs.
-        if not header_ids or not all_dates:
+        no_crew = not header_ids or not all_dates
+        if no_crew and not include_empty:
             continue
-        activity_start = min(all_dates)
-        activity_end = max(all_dates)
+        due_out = j[4] or j[12]
+        due_back = j[5] or due_out
+        if no_crew:
+            activity_start = due_out.date()
+            activity_end = due_back.date()
+            crew_outside = None
+        else:
+            activity_start = min(all_dates)
+            activity_end = max(all_dates)
+            # Crew days outside the job's own dates (HireTrack does not move
+            # crew days when the job's dates are edited afterwards).
+            before = (due_out.date() - activity_start).days if activity_start < due_out.date() else 0
+            after = (activity_end - due_back.date()).days if activity_end > due_back.date() else 0
+            crew_outside = (
+                {"before": before, "after": after}
+                if max(before, after) >= CREW_OUTSIDE_TOLERANCE_DAYS
+                else None
+            )
         result_jobs.append(
             {
                 "id": (j[1] or "").strip(),
                 "status": defcon.get(j[3], str(j[3])),
                 "statusRank": defcon_rank.get(j[3], 0),
                 "name": (j[2] or "").strip(),
-                "start": j[4].date().isoformat(),
-                "end": j[5].date().isoformat(),
+                "start": due_out.date().isoformat(),
+                "end": due_back.date().isoformat(),
                 "activityStart": activity_start.isoformat(),
                 "activityEnd": activity_end.isoformat(),
+                "noCrew": no_crew,
+                "crewOutside": crew_outside,
                 "crewBoss": managers.get(j[6], "Unassigned"),
+                "salesperson": salespeople.get(j[11]) or "—",
+                "heat": heat_by_ref.get((j[1] or "").strip()),
                 "client": clients.get(j[7]) or "—",
                 "jobType": job_types.get(j[8]) or "—",
                 "venue": venues.get(j[9]) or "—",
@@ -203,7 +392,93 @@ def read_crew_list(cursor, window_start, window_end):
             }
         )
 
-    return {"jobs": result_jobs, "crewRoster": crew_roster}
+    return result_jobs, heat_error
+
+
+def read_crew_list(cursor, window_start, window_end):
+    # See _build_jobs for the performance notes (never CrewPositions/
+    # CrewShifts in bulk) and _candidate_jobs for what makes a job "in the
+    # window" (its own dates OR any of its crew days).
+    jobs = _candidate_jobs(cursor, window_start, window_end)
+    result_jobs, heat_error = _build_jobs(cursor, jobs)
+    cursor.execute(
+        "SELECT SURNAME, FORENAME FROM Name2 WHERE CREW = TRUE AND (Archived IS NULL OR Archived = FALSE)"
+    )
+    crew_roster = sorted(
+        {display_name(r.SURNAME, r.FORENAME) for r in cursor.fetchall() if (r.SURNAME or "").strip() or (r.FORENAME or "").strip()}
+    )
+    result = {"jobs": result_jobs, "crewRoster": crew_roster, "heatModel": _heat_model_info()}
+    if heat_error:
+        result["heatError"] = heat_error
+    return result
+
+
+def _heat_model_info():
+    """Who/when trained the градусник + how the last automatic quarterly
+    retrain went (written by crew_heat_retrain.py) - shown in the page help.
+    Never raises: this is informational only."""
+    info = {}
+    try:
+        model = crew_heat.load_model()
+        info = {"trained": model.get("trained"), "holdoutAuc": model.get("holdout_auc"), "nRows": model.get("n_rows")}
+        last_path = os.path.join(os.path.dirname(crew_heat.MODEL_PATH), "crew_heat_retrain_last.json")
+        if os.path.exists(last_path):
+            with open(last_path, "r", encoding="utf-8") as fh:
+                last = json.load(fh)
+            info["lastRun"] = {
+                "runAt": last.get("run_at"),
+                "accepted": bool(last.get("accepted")),
+                "reasons": last.get("reasons") or [],
+                "error": last.get("error"),
+            }
+    except Exception:  # noqa: BLE001
+        pass
+    return info
+
+
+# Latin look-alikes -> Cyrillic, so "P7675MSK" finds "Р7675МСК" (job refs start
+# with a CYRILLIC letter and end in Cyrillic suffixes; people type either).
+_HOMOGLYPHS = str.maketrans("abcehkmoptxy", "авсенкмортху")
+SEARCH_LIMIT = 60
+SEARCH_MIN_TERM = 2
+
+
+def _norm_search(text):
+    return (text or "").lower().replace("ё", "е").translate(_HOMOGLYPHS)
+
+
+def read_job_search(cursor, terms):
+    # Global job search by number / title, deliberately IGNORING the date
+    # window and the status filter (user, 2026-12-04: "если мы вводим номер
+    # проекта, мы в любом случае его находим"). One full scan of JOBS (7k rows,
+    # ~0.1s) filtered in Python, so no Cyrillic ever travels inside SQL and
+    # nothing here can hit a slow plan. Any term matching Job_Ref or Job_Title
+    # (substring, case-insensitive) selects the job; newest first, capped.
+    needles = [_norm_search(t.strip()) for t in (terms or []) if len((t or "").strip()) >= SEARCH_MIN_TERM][:8]
+    if not needles:
+        return {"jobs": [], "notCrewing": [], "truncated": False}
+    cursor.execute(
+        """
+        SELECT JobNo, Job_Ref, Job_Title, Status, "Due Out", "Due Back", xCrewManager,
+               Client, "Type", Venue, "Handler", "SalesPerson", CreatedDate, NewCrewing
+        FROM JOBS
+        """
+    )
+    matches = []
+    for r in cursor.fetchall():
+        hay = _norm_search("%s %s" % (r[1] or "", r[2] or ""))
+        if any(n in hay for n in needles):
+            matches.append(r)
+    matches.sort(key=lambda r: r[4] or r[12] or datetime.min, reverse=True)
+    truncated = len(matches) > SEARCH_LIMIT
+    matches = matches[:SEARCH_LIMIT]
+    crewing = [r for r in matches if r[13]]
+    not_crewing = [(r[1] or "").strip() for r in matches if not r[13]]
+    result_jobs, heat_error = _build_jobs(cursor, crewing, include_empty=True)
+    result = {"jobs": result_jobs, "notCrewing": not_crewing, "truncated": truncated}
+    if heat_error:
+        result["heatError"] = heat_error
+    return result
 
 
 def read_job_detail(cursor, job_ref):
@@ -696,6 +971,8 @@ def main():
             window_start = _parse_date(request.get("windowStart"), "windowStart")
             window_end = _parse_date(request.get("windowEnd"), "windowEnd")
             result = read_crew_list(cursor, window_start, window_end)
+        elif operation == "crew-job-search":
+            result = read_job_search(cursor, request.get("terms"))
         elif operation == "crew-job-detail":
             result = read_job_detail(cursor, request.get("jobRef"))
         elif operation == "linkable-companies":

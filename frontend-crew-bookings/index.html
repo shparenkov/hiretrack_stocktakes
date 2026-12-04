@@ -69,11 +69,18 @@
         <option value="start">Job/Crewing Start Date</option>
       </select>
     </label>
+    <label class="window-field">Сортировка
+      <select id="sort-by">
+        <option value="date">По дате</option>
+        <option value="heat">Горячие сверху (градусник)</option>
+      </select>
+    </label>
   </div>
+  <div id="search-note" class="search-note" hidden></div>
   <div id="load-status" class="load-status">Загрузка данных из HireTrack…</div>
   <div class="gantt-scroll">
     <div id="gantt"></div>
   </div>
-  <script src="app.js?v=22"></script>
+  <script src="app.js?v=25"></script>
 </body>
 </html>

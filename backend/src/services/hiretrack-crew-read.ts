@@ -41,6 +41,12 @@ export interface CrewBookingsPhase {
   positions: CrewBookingsPosition[];
 }
 
+export interface CrewHeat {
+  score: number; // integer 0..10
+  pct: number; // model probability, 0..100 (shown only in the tooltip)
+  reasons: Array<{ text: string; sign: 1 | -1 }>;
+}
+
 export interface CrewBookingsJob {
   id: string;
   status: string;
@@ -51,6 +57,20 @@ export interface CrewBookingsJob {
   activityStart: string;
   activityEnd: string;
   crewBoss: string;
+  // JOBS."SalesPerson" resolved through Users.UserName ("А. Сажин") - the
+  // grid shows this instead of crewBoss (2026-12-04).
+  salesperson: string;
+  // Градусник: 0 (cold) .. 10 (hot) = how likely a Запрос/Бронь job is to
+  // happen, with plain-language reasons. null for other statuses or if the
+  // score could not be computed (see heatError in CrewBookingsData).
+  heat: CrewHeat | null;
+  // true when the job has no crew data at all (only returned by the global
+  // search - the window list hides such jobs).
+  noCrew: boolean;
+  // Set when the crew days sit >= 3 days outside the job's own dates (HireTrack
+  // does not move crew days when job dates are edited): how many days the crew
+  // starts before the job / ends after it.
+  crewOutside: { before: number; after: number } | null;
   client: string;
   jobType: string;
   venue: string;
@@ -66,6 +86,15 @@ export interface CrewBookingsJob {
 export interface CrewBookingsData {
   jobs: CrewBookingsJob[];
   crewRoster: string[];
+  // Set when the градусник could not be computed (jobs then have heat: null).
+  heatError?: string;
+  // Training info of the градусник model + result of the last quarterly retrain.
+  heatModel?: {
+    trained?: string | null;
+    holdoutAuc?: number | null;
+    nRows?: number | null;
+    lastRun?: { runAt: string | null; accepted: boolean; reasons: string[]; error: string | null };
+  };
   // When this snapshot was actually pulled from HireTrack (not when this
   // particular HTTP response was served - a request can be served straight
   // from the cache below) - lets the frontend show a real "data as of..."
@@ -291,6 +320,21 @@ export async function getCrewBookingsData(options: {
 export async function getCrewJobDetail(jobRef: string): Promise<CrewJobDetail> {
   const raw = await runCrewOdbcRead<Omit<CrewJobDetail, 'fetchedAt'>>({ operation: 'crew-job-detail', jobRef });
   return { ...raw, fetchedAt: new Date().toISOString() };
+}
+
+// Global job search by number/title, ignoring the date window and status
+// filter (2026-12-04). Uncached: one JOBS scan (~0.1s) + the same cheap
+// per-job lookups as the list, only for the (<=60) matches.
+export interface CrewJobSearchResult {
+  jobs: CrewBookingsJob[];
+  // Matches that exist in HireTrack but are not in the enhanced crew module.
+  notCrewing: string[];
+  truncated: boolean;
+  heatError?: string;
+}
+
+export async function searchCrewJobs(terms: string[]): Promise<CrewJobSearchResult> {
+  return runCrewOdbcRead<CrewJobSearchResult>({ operation: 'crew-job-search', terms });
 }
 
 // Uncached, same reasoning as getCrewJobDetail - one job's lists, ~0.5-1.5s

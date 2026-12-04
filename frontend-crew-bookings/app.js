@@ -8,6 +8,42 @@ const DAY_W = 100; // keep in sync with --day-w in styles.css
 
 let JOBS = [];
 let CREW = [];
+// Global-search hits (work found by number/title regardless of the date window
+// and status filter) - kept apart from JOBS, which is replaced on every
+// window load. Same job shape as JOBS entries.
+let SEARCH_JOBS = [];
+// Training info of the градусник model (from /data), shown in the help modal.
+let HEAT_MODEL = null;
+
+function heatModelNote() {
+  const m = HEAT_MODEL;
+  if (!m || !m.trained) return "Сведения о модели пока не загружены.";
+  const fmtD = (iso) => (iso ? iso.slice(8, 10) + "." + iso.slice(5, 7) + "." + iso.slice(0, 4) : "—");
+  let text = `Модель обучена ${fmtD(m.trained)} на ${m.nRows || "?"} примерах из истории HireTrack`;
+  if (typeof m.holdoutAuc === "number") {
+    text += `; качество на последнем годе (AUC) ${m.holdoutAuc.toFixed(2)} (0,50 — случайно, 1,00 — идеально; простой «статус Бронь/Запрос» даёт около 0,72)`;
+  }
+  text += ". Пересчитывается автоматически раз в квартал (1 января, апреля, июля, октября): новые веса вступают в силу, только если проходят проверку качества, иначе остаётся прежняя модель.";
+  const r = m.lastRun;
+  if (r) {
+    const when = r.runAt ? r.runAt.slice(8, 10) + "." + r.runAt.slice(5, 7) + "." + r.runAt.slice(0, 4) : "";
+    if (r.error) text += ` Последний пересчёт (${when}) завершился ошибкой — модель не менялась, нужна проверка разработчиком.`;
+    else if (r.accepted) text += ` Последний пересчёт (${when}): новая модель принята.`;
+    else text += ` Последний пересчёт (${when}): новая модель отклонена проверкой (${(r.reasons || []).join("; ")}), работает прежняя.`;
+  }
+  return text;
+}
+
+// A job is looked up in the window list first, then in the search hits, so
+// every handler (expand, assign, notes...) works for a job found by search
+// even when it is not in the currently loaded window.
+function findJob(jobId) {
+  return JOBS.find((j) => j.id === jobId) || SEARCH_JOBS.find((j) => j.id === jobId);
+}
+function allJobs() {
+  const ids = new Set(JOBS.map((j) => j.id));
+  return JOBS.concat(SEARCH_JOBS.filter((j) => !ids.has(j.id)));
+}
 let start = new Date();
 let end = new Date();
 let DAY_COUNT = 14;
@@ -38,7 +74,7 @@ function todayStr() {
 
 // Top-bar window controls: pick the first visible day column and how many
 // days to show (3/7/14/30 presets or a custom count) — days scroll, the
-// left Job/Название/Crew Boss columns stay put (position:sticky in CSS).
+// left Job/Название/Salesperson columns stay put (position:sticky in CSS).
 function setWindow(startStr, length) {
   start = new Date(startStr + "T00:00:00");
   DAY_COUNT = Math.max(1, length);
@@ -71,6 +107,15 @@ const state = {
   searchTerms: [], // pinned search terms (Enter in the search box) - see commitSearchTerm()
   exportPending: new Set(), // job ids with an equipment Excel export in flight (survives re-renders)
   groupBy: "none",
+  sortBy: "date", // "date" (как пришло из HireTrack) | "heat" (горячие сверху)
+  // Global search state (see runGlobalSearch): the terms the current
+  // SEARCH_JOBS were fetched for, so render() knows whether the results match
+  // what is typed now or are still loading.
+  searchResultKey: "",
+  searchLoading: false,
+  searchError: "",
+  searchNotCrewing: [],
+  searchTruncated: false,
   assignErrors: new Map(), // key: `${jobId}::${phaseIdx}::${posIdx}` -> message
   // Non-blocking "this person is already booked elsewhere" heads-up from
   // the write bridge (mirrors HireTrack NX's own schedule-conflict check) -
@@ -113,7 +158,7 @@ function renderHeader() {
     `<div class="cell toggle"></div>`,
     `<div class="cell col-job">Job</div>`,
     `<div class="cell col-name">Название</div>`,
-    `<div class="cell col-crew">Crew Boss</div>`,
+    `<div class="cell col-crew">Salesperson</div>`,
   ];
   const today = todayStr();
   for (let i = 0; i < DAY_COUNT; i++) {
@@ -146,14 +191,22 @@ function barStyle(s, e) {
 // that partially overlap still render fine (bar + «/» truncation markers
 // in renderJobRow) and stay visible here - only a zero-overlap job is
 // filtered out.
+//
+// Since 2026-12-04 a job also counts as "in the window" when its OWN dates
+// (job.start..job.end) overlap it, not only its crew span: HireTrack does not
+// move crew days when a manager later edits the job's dates, so the two can be
+// far apart (job Р7675МСК: job 13-14.12, crew 13-15.11) and the job used to be
+// invisible in every window.
+function spanOverlapsWindow(spanStart, spanEnd) {
+  const s = colFor(spanStart);
+  const e = colFor(spanEnd) + 1;
+  return Math.max(s, 1) < Math.min(e, DAY_COUNT + 1);
+}
 function jobOverlapsWindow(job) {
-  const barStart = job.activityStart || job.start;
-  const barEnd = job.activityEnd || job.end;
-  const s = colFor(barStart);
-  const e = colFor(barEnd) + 1;
-  const sClamped = Math.max(s, 1);
-  const eClamped = Math.min(e, DAY_COUNT + 1);
-  return sClamped < eClamped;
+  return (
+    spanOverlapsWindow(job.activityStart || job.start, job.activityEnd || job.end) ||
+    spanOverlapsWindow(job.start, job.end)
+  );
 }
 
 // Total shift count for this job on a given calendar day, summed across ALL
@@ -172,8 +225,60 @@ function jobDayShiftCount(job, dateStr) {
   return total;
 }
 
+// Градусник: 0 (холодно) .. 10 (горячо) - насколько вероятно, что работа в
+// статусе Запрос/Бронь состоится (см. crew_heat.py). Значок рядом со статусом,
+// причины и процент модели - во всплывающей подсказке. У работ с другими
+// статусами (Подтверждено/В работе) градусника нет.
+function heatLevel(score) {
+  if (score >= 7) return "hot";
+  if (score >= 4) return "warm";
+  return "cold";
+}
+function escapeAttr(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+}
+function heatBadgeHtml(job) {
+  const h = job.heat;
+  if (!h) return "";
+  const lines = [`Градусник ${h.score} из 10 (около ${h.pct}% что работа состоится)`];
+  for (const r of h.reasons || []) lines.push(`${r.sign > 0 ? "+" : "−"} ${r.text}`);
+  return `<span class="heat-badge heat-${heatLevel(h.score)}" title="${escapeAttr(lines.join("\n"))}">${h.score}</span>`;
+}
+
+// dd.mm.yy from an ISO date string
+function fmtShortDate(iso) {
+  const [y, m, d] = iso.split("-");
+  return `${d}.${m}.${y.slice(2)}`;
+}
+
+// ⚠ next to the status when the job's crew days sit >= 3 days outside the
+// job's own dates (HireTrack keeps crew days where they were when the job's
+// dates are edited afterwards - the classic case is a manager fixing the job
+// date but not the crew area). Tooltip says which side and by how much.
+function crewOutsideBadgeHtml(job) {
+  const c = job.crewOutside;
+  if (!c) return "";
+  const parts = [];
+  if (c.before >= 3) parts.push(`персонал начинается на ${c.before} дн. раньше начала работы`);
+  if (c.after >= 3) parts.push(`персонал заканчивается на ${c.after} дн. позже конца работы`);
+  const text =
+    `Персонал вне дат работы.\nРабота: ${fmtShortDate(job.start)} – ${fmtShortDate(job.end)}\n` +
+    `Персонал: ${fmtShortDate(job.activityStart)} – ${fmtShortDate(job.activityEnd)}\n` +
+    `${parts.join("; ")}.\nВозможно, даты работы изменили позже, а дни персонала остались прежними — стоит проверить.`;
+  return `<span class="crew-outside" title="${escapeAttr(text)}">&#9888;</span>`;
+}
+
+function outOfWindowNoteHtml(job) {
+  const crew = job.noCrew
+    ? "персонал не создан"
+    : `персонал ${fmtShortDate(job.activityStart)} – ${fmtShortDate(job.activityEnd)}`;
+  return `<span class="out-note">Вне выбранного периода: работа ${fmtShortDate(job.start)} – ${fmtShortDate(job.end)}, ${crew}
+    <button type="button" class="goto-btn" data-action="goto-job" data-job="${job.id}" title="Переключить период на даты этой работы">Перейти к датам</button></span>`;
+}
+
 function renderJobRow(job) {
   const expanded = state.expandedJobs.has(job.id);
+  const outOfWindow = !jobOverlapsWindow(job);
   // The bar spans actual crew-activity dates (min/max across all phases),
   // not Due Out/Due Back - a job can run for months while crew is only
   // actually needed on a handful of days within it.
@@ -219,22 +324,34 @@ function renderJobRow(job) {
     );
   }
 
-  return `<div class="row job${expanded ? " expanded" : ""}" data-job="${job.id}">
+  // Light "job's own dates" bar, drawn only when it differs from the crew bar
+  // (crew outside the job dates, or no crew at all) so you can see where the
+  // job itself sits relative to the crew.
+  let jobDatesBarHtml = "";
+  if ((job.crewOutside || job.noCrew) && spanOverlapsWindow(job.start, job.end)) {
+    const js = Math.max(colFor(job.start), 1);
+    const je = Math.min(colFor(job.end) + 1, DAY_COUNT + 1);
+    jobDatesBarHtml = `<div class="bar job-dates-bar" style="${barStyle(js, je)}" title="Даты работы: ${job.start} → ${job.end}"></div>`;
+  }
+
+  return `<div class="row job${expanded ? " expanded" : ""}${outOfWindow ? " out-of-window" : ""}" data-job="${job.id}">
     <div class="cell toggle">
       <button class="toggle-btn" data-action="toggle-job" data-job="${job.id}">${expanded ? "−" : "+"}</button>
     </div>
     <div class="cell col-job">
       <span class="job-code">${job.id}</span> <span class="job-status ${statusClass}">[${job.status}]</span>
+      ${heatBadgeHtml(job)}${crewOutsideBadgeHtml(job)}
     </div>
     <div class="cell col-name">
-      <span class="job-name">${job.name}</span>
+      <span class="job-name">${job.name}${outOfWindow ? outOfWindowNoteHtml(job) : ""}</span>
       <button type="button" class="export-btn" data-action="export-equipment" data-job="${job.id}"
         title="Выгрузить список оборудования по работе в Excel"${state.exportPending.has(job.id) ? " disabled" : ""}>${
           state.exportPending.has(job.id) ? "…" : "&#8681; XLS"
         }</button>
     </div>
-    <div class="cell col-crew">${job.crewBoss}</div>
+    <div class="cell col-crew">${job.salesperson}</div>
     <div class="bar-track">
+      ${jobDatesBarHtml}
       ${barHtml}
       ${dayCountCells.join("")}
     </div>
@@ -599,27 +716,57 @@ function render() {
 
   const rows = [renderHeader()];
 
-  let visibleJobs = JOBS.filter((j) =>
-    state.statusAndAbove ? (j.statusRank ?? 0) >= state.statusFilter : (j.statusRank ?? 0) === state.statusFilter
-  );
-  visibleJobs = visibleJobs.filter(jobOverlapsWindow);
-  // Pinned terms (Enter in the search box, see commitSearchTerm) plus
-  // whatever's still being typed - a job matches if ANY term matches its
-  // id or name, so pinning several project numbers shows all of them at
-  // once instead of narrowing down to their intersection.
-  const searchTerms = state.searchTerms.map((t) => t.toLowerCase());
-  const liveQuery = state.searchQuery.trim().toLowerCase();
-  if (liveQuery) searchTerms.push(liveQuery);
-  if (searchTerms.length) {
-    visibleJobs = visibleJobs.filter((j) => {
-      const idL = j.id.toLowerCase();
-      const nameL = j.name.toLowerCase();
-      return searchTerms.some((t) => idL.includes(t) || nameL.includes(t));
-    });
+  // Searching by number/title is GLOBAL (2026-12-04): once there is a search
+  // term of 2+ characters and the server has answered for exactly these terms,
+  // the list is the search hits from ALL periods and statuses - the date window
+  // and the status filter do not apply to them (a job is always found).
+  // Filtering by date window is the other mode: no search text, window/status
+  // filters as usual. While the global answer is pending (or failed) the old
+  // local filter inside the loaded window is used as a fallback.
+  const globalTerms = activeGlobalTerms();
+  const useGlobal =
+    globalTerms.length > 0 && state.searchResultKey === globalTerms.join("\n") && !state.searchError;
+  let visibleJobs;
+  if (useGlobal) {
+    const seen = new Set();
+    visibleJobs = [];
+    for (const s of SEARCH_JOBS) {
+      const j = findJob(s.id);
+      if (j && !seen.has(j.id)) {
+        seen.add(j.id);
+        visibleJobs.push(j);
+      }
+    }
+  } else {
+    visibleJobs = JOBS.filter((j) =>
+      state.statusAndAbove ? (j.statusRank ?? 0) >= state.statusFilter : (j.statusRank ?? 0) === state.statusFilter
+    );
+    visibleJobs = visibleJobs.filter(jobOverlapsWindow);
+    // Pinned terms (Enter in the search box, see commitSearchTerm) plus
+    // whatever's still being typed - a job matches if ANY term matches its
+    // id or name, so pinning several project numbers shows all of them at
+    // once instead of narrowing down to their intersection.
+    const searchTerms = state.searchTerms.map((t) => t.toLowerCase());
+    const liveQuery = state.searchQuery.trim().toLowerCase();
+    if (liveQuery) searchTerms.push(liveQuery);
+    if (searchTerms.length) {
+      visibleJobs = visibleJobs.filter((j) => {
+        const idL = j.id.toLowerCase();
+        const nameL = j.name.toLowerCase();
+        return searchTerms.some((t) => idL.includes(t) || nameL.includes(t));
+      });
+    }
   }
+  updateSearchNote(globalTerms, useGlobal);
   const groupKey = GROUP_FIELDS[state.groupBy];
   if (groupKey) {
     visibleJobs = [...visibleJobs].sort((a, b) => String(groupKey(a)).localeCompare(String(groupKey(b)), "ru"));
+  } else if (state.sortBy === "heat") {
+    // Уже подтверждённые работы (градусника нет) считаются «10+» и идут
+    // первыми, дальше Запрос/Бронь от горячих к холодным; при равенстве
+    // порядок по дате не меняется (сортировка стабильная, список уже по дате).
+    const key = (j) => (j.heat ? j.heat.score : 11);
+    visibleJobs = [...visibleJobs].sort((a, b) => key(b) - key(a));
   }
 
   let lastGroup = undefined;
@@ -669,7 +816,7 @@ const jobDetailTimers = new Map(); // jobId -> intervalId
 const JOB_DETAIL_REFRESH_MS = 25000;
 
 async function loadJobDetail(jobId) {
-  const job = JOBS.find((j) => j.id === jobId);
+  const job = findJob(jobId);
   if (!job) return;
   try {
     const resp = await fetch(`/api/crew-bookings/job-detail?jobRef=${encodeURIComponent(jobId)}`);
@@ -694,7 +841,7 @@ async function expandJob(jobId) {
   state.expandedJobs.add(jobId);
   render();
   await loadJobDetail(jobId);
-  const job = JOBS.find((j) => j.id === jobId);
+  const job = findJob(jobId);
   if (job) job.phases.forEach((_, idx) => state.expandedPhases.add(`${jobId}::${idx}`));
   render();
   if (!jobDetailTimers.has(jobId)) {
@@ -768,6 +915,12 @@ document.getElementById("gantt").addEventListener("click", (ev) => {
     } else {
       expandJob(id);
     }
+  } else if (btn.dataset.action === "goto-job") {
+    // Jump the window to where this job actually is: its crew days if it has
+    // any (that is where the people are), else the job's own dates. The
+    // search stays active, so the list keeps showing the same hits.
+    const job = findJob(btn.dataset.job);
+    if (job) applyWindow(job.noCrew ? job.start : job.activityStart, DAY_COUNT);
   } else if (btn.dataset.action === "export-equipment") {
     exportJobEquipment(btn);
   } else if (btn.dataset.action === "toggle-phase") {
@@ -820,7 +973,7 @@ async function throwForResponse(resp) {
 // here is what caused assignments to silently "stick" in the browser but
 // never reach HireTrack.
 async function confirmAssignee(jobId, phaseIdx, posIdx, value, offerStatus) {
-  const job = JOBS.find((j) => j.id === jobId);
+  const job = findJob(jobId);
   const phase = job.phases[Number(phaseIdx)];
   const position = phase.positions[Number(posIdx)];
   const key = `${jobId}::${phaseIdx}::${posIdx}`;
@@ -866,7 +1019,7 @@ async function confirmAssignee(jobId, phaseIdx, posIdx, value, offerStatus) {
 }
 
 async function removeAssignee(jobId, phaseIdx, posIdx) {
-  const job = JOBS.find((j) => j.id === jobId);
+  const job = findJob(jobId);
   const phase = job.phases[Number(phaseIdx)];
   const position = phase.positions[Number(posIdx)];
   const key = `${jobId}::${phaseIdx}::${posIdx}`;
@@ -903,7 +1056,7 @@ async function removeAssignee(jobId, phaseIdx, posIdx) {
 // "Not Allocated" in HT, until synced - see needsAllocation in
 // renderPositionRow).
 async function syncShifts(jobId, phaseIdx, posIdx) {
-  const job = JOBS.find((j) => j.id === jobId);
+  const job = findJob(jobId);
   const phase = job.phases[Number(phaseIdx)];
   const position = phase.positions[Number(posIdx)];
   const key = `${jobId}::${phaseIdx}::${posIdx}`;
@@ -1008,7 +1161,7 @@ function openAssigneeDropdown(input) {
     renderAssigneeDropdownContent(input);
     return;
   }
-  const job = JOBS.find((j) => j.id === input.dataset.job);
+  const job = findJob(input.dataset.job);
   const phase = job.phases[Number(input.dataset.phase)];
   const position = phase.positions[Number(input.dataset.pos)];
   const ctx = positionAffinityContext(job, position);
@@ -1131,7 +1284,7 @@ function openRoleNoteEditor(btn) {
   const jobId = btn.dataset.job;
   const phaseIdx = Number(btn.dataset.phase);
   const posIdx = Number(btn.dataset.pos);
-  const job = JOBS.find((j) => j.id === jobId);
+  const job = findJob(jobId);
   const phase = job.phases[phaseIdx];
   const position = phase.positions[posIdx];
   openNotesPopover(btn, {
@@ -1159,7 +1312,7 @@ function openShiftNoteEditor(cell) {
   const phaseIdx = Number(cell.dataset.phase);
   const posIdx = Number(cell.dataset.pos);
   const dayIdx = Number(cell.dataset.dayIndex);
-  const job = JOBS.find((j) => j.id === jobId);
+  const job = findJob(jobId);
   const phase = job.phases[phaseIdx];
   const position = phase.positions[posIdx];
   const shiftId = position.shiftIds[dayIdx];
@@ -1227,18 +1380,20 @@ async function loadCrewData(options) {
     return {
       ...j,
       crewBoss: j.crewBoss || "Unassigned",
+      salesperson: j.salesperson || "—",
       phases: existing && existing.phases && existing.phases.length ? existing.phases : j.phases,
     };
   });
   CREW = data.crewRoster;
   lastFetchedAt = data.fetchedAt ? new Date(data.fetchedAt) : new Date();
+  HEAT_MODEL = data.heatModel || null;
   updateFreshnessLabel();
   // The job list is now scoped to the current date window (see backend
   // change 2026-09-10) rather than always holding every not-yet-lapsed job
   // regardless of window - a job that fell out of range on this fetch is
   // gone from JOBS entirely, so any stale expanded/timer state pointing at
   // it needs cleaning up instead of quietly polling a job that can't render.
-  const jobIds = new Set(JOBS.map((j) => j.id));
+  const jobIds = new Set(allJobs().map((j) => j.id)); // search hits stay expanded too
   for (const jobId of Array.from(state.expandedJobs)) {
     if (!jobIds.has(jobId)) collapseJob(jobId);
   }
@@ -1264,7 +1419,7 @@ async function prefetchDayCounts() {
   if (dayCountPrefetchRunning) return;
   dayCountPrefetchRunning = true;
   try {
-    const pending = JOBS.filter((j) => !j.phases.length && jobOverlapsWindow(j));
+    const pending = allJobs().filter((j) => !j.phases.length && !j.noCrew && jobOverlapsWindow(j));
     let cursor = 0;
     async function worker() {
       while (cursor < pending.length) {
@@ -1273,7 +1428,7 @@ async function prefetchDayCounts() {
           const resp = await fetch(`/api/crew-bookings/job-detail?jobRef=${encodeURIComponent(job.id)}`);
           if (!resp.ok) continue;
           const data = await resp.json();
-          const current = JOBS.find((j) => j.id === job.id);
+          const current = findJob(job.id);
           // Only apply if still collapsed and nothing else (e.g. the user
           // expanding it in the meantime) already populated phases first.
           if (current && !current.phases.length && !state.expandedJobs.has(current.id)) {
@@ -1456,17 +1611,131 @@ function commitSearchTerm(rawValue) {
   jobSearchInput.value = "";
   renderSearchChips();
   render();
+  scheduleGlobalSearch(true);
 }
 
 function removeSearchTerm(idx) {
   state.searchTerms.splice(idx, 1);
   renderSearchChips();
   render();
+  scheduleGlobalSearch(true);
+}
+
+// ---- Global search (by number / title, ignores the date window & status) ----
+// Terms shorter than 2 characters are not sent to the server (they would match
+// half of HireTrack) - they only filter inside the loaded window, as before.
+function activeGlobalTerms() {
+  const terms = [...state.searchTerms, state.searchQuery.trim()].filter((t) => t.length >= 2);
+  const seen = new Set();
+  return terms.filter((t) => {
+    const k = t.toLowerCase();
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
+let searchSeq = 0;
+let searchTimer = null;
+
+function clearGlobalSearch() {
+  searchSeq++; // drop any answer still in flight
+  SEARCH_JOBS = [];
+  state.searchResultKey = "";
+  state.searchLoading = false;
+  state.searchError = "";
+  state.searchNotCrewing = [];
+  state.searchTruncated = false;
+  // A job that was only on screen because of the search is gone now.
+  for (const id of Array.from(state.expandedJobs)) {
+    if (!findJob(id)) collapseJob(id);
+  }
+}
+
+function scheduleGlobalSearch(immediate) {
+  clearTimeout(searchTimer);
+  if (!activeGlobalTerms().length) {
+    clearGlobalSearch();
+    render();
+    return;
+  }
+  searchTimer = setTimeout(runGlobalSearch, immediate ? 0 : 350);
+}
+
+async function runGlobalSearch() {
+  const terms = activeGlobalTerms();
+  if (!terms.length) {
+    clearGlobalSearch();
+    render();
+    return;
+  }
+  const key = terms.join("\n");
+  const seq = ++searchSeq;
+  state.searchLoading = true;
+  state.searchError = "";
+  render(); // shows "Ищу по всем периодам…" (and the local fallback) right away
+  try {
+    const params = new URLSearchParams();
+    terms.forEach((t) => params.append("term", t));
+    const resp = await fetch(`/api/crew-bookings/search?${params}`);
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => "");
+      throw new Error(text || `HTTP ${resp.status}`);
+    }
+    const data = await resp.json();
+    if (seq !== searchSeq) return; // a newer search superseded this one
+    const old = new Map(SEARCH_JOBS.map((j) => [j.id, j]));
+    SEARCH_JOBS = data.jobs.map((j) => {
+      const prev = old.get(j.id);
+      return {
+        ...j,
+        crewBoss: j.crewBoss || "Unassigned",
+        salesperson: j.salesperson || "—",
+        phases: prev && prev.phases && prev.phases.length ? prev.phases : j.phases,
+      };
+    });
+    state.searchResultKey = key;
+    state.searchNotCrewing = data.notCrewing || [];
+    state.searchTruncated = !!data.truncated;
+  } catch (e) {
+    if (seq !== searchSeq) return;
+    console.error("Глобальный поиск не удался:", e);
+    state.searchError = e.message || "ошибка";
+  } finally {
+    if (seq === searchSeq) state.searchLoading = false;
+  }
+  render();
+  void prefetchDayCounts();
+}
+
+function updateSearchNote(globalTerms, useGlobal) {
+  const el = document.getElementById("search-note");
+  if (!el) return;
+  if (!globalTerms.length) {
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  el.classList.toggle("error", !!state.searchError);
+  let text;
+  if (state.searchError) {
+    text = `Поиск по всем периодам не удался (${state.searchError}) — показан поиск только внутри выбранного периода.`;
+  } else if (!useGlobal) {
+    text = "Ищу по всем периодам…";
+  } else {
+    text = `Поиск по номеру/названию: показаны работы из всех периодов и со всеми статусами — фильтры «период» и «статус» не действуют. Найдено: ${SEARCH_JOBS.length}.`;
+    if (!SEARCH_JOBS.length) text = "Поиск по номеру/названию: ничего не найдено ни в одном периоде.";
+    if (state.searchTruncated) text += " Показаны первые 60, уточните запрос.";
+    if (state.searchNotCrewing.length)
+      text += ` Есть в HireTrack, но без расширенного персонала (Crew Bookings их не показывает): ${state.searchNotCrewing.slice(0, 8).join(", ")}.`;
+  }
+  el.textContent = text;
 }
 
 jobSearchInput.addEventListener("input", (ev) => {
   state.searchQuery = ev.target.value;
   render();
+  scheduleGlobalSearch(false);
 });
 jobSearchInput.addEventListener("keydown", (ev) => {
   if (ev.key === "Enter") {
@@ -1487,6 +1756,24 @@ document.getElementById("group-by").addEventListener("change", (ev) => {
   state.groupBy = ev.target.value;
   render();
 });
+const SORT_BY_KEY = "crewBookingsSortBy";
+const sortBySelect = document.getElementById("sort-by");
+try {
+  const saved = localStorage.getItem(SORT_BY_KEY);
+  if (saved === "heat" || saved === "date") state.sortBy = saved;
+} catch (e) {
+  // storage unavailable - stays on the default (by date)
+}
+sortBySelect.value = state.sortBy;
+sortBySelect.addEventListener("change", (ev) => {
+  state.sortBy = ev.target.value;
+  try {
+    localStorage.setItem(SORT_BY_KEY, state.sortBy);
+  } catch (e) {
+    // not worth failing over
+  }
+  render();
+});
 
 // In-app справка (Help) - a plain-language reference for the buttons/icons/
 // warnings built up across this page over time, so people using it don't
@@ -1500,7 +1787,7 @@ const HELP_SECTIONS = [
       {
         term: "Начальная дата / «, ‹, ›, » / 3д-30д / Свой период",
         desc:
-          "Задают видимый диапазон дат. Это не просто «что видно» — сами работы теперь подгружаются именно под этот диапазон: работа появится в списке, если её даты попадают в выбранный период, сколько бы времени назад или вперёд это ни было. Переключение периода делает новый запрос к HireTrack (может занять секунду-две).",
+          "Задают видимый диапазон дат. Это не просто «что видно» — сами работы теперь подгружаются именно под этот диапазон: работа появится в списке, если в выбранный период попадают её даты ИЛИ любой день её персонала, сколько бы времени назад или вперёд это ни было. Переключение периода делает новый запрос к HireTrack (может занять секунду-две).",
       },
       {
         term: "Статус / «и выше»",
@@ -1508,17 +1795,55 @@ const HELP_SECTIONS = [
           "Показывает работы с выбранным статусом (Запрос/Бронь/Подтверждено/В работе) или, если отмечено «и выше», с этим статусом и всеми более «продвинутыми».",
       },
       {
-        term: "Поиск",
+        term: "Поиск (по номеру или названию, от 2 символов)",
         desc:
-          "Фильтр по номеру или названию работы среди уже загруженного (текущего периода). Enter закрепляет введённое как отдельную метку рядом (можно закрепить несколько номеров подряд — показываются работы, подходящие под любую из меток); Backspace на пустом поле убирает последнюю метку, либо жмите ✕ на конкретной.",
+          "Ищет работу по ВСЕМ периодам и ВСЕМ статусам: выбранный период и фильтр статуса на поиск не действуют, работа находится всегда (над списком появится синяя подсказка). Если найденная работа лежит вне выбранного периода, в её строке написано, где она и где её персонал, и есть кнопка «Перейти к датам» — она переключает период на даты персонала этой работы. Можно набирать латиницей (P7675MSK найдёт Р7675МСК). Enter закрепляет введённое как отдельную метку (можно закрепить несколько номеров — показываются работы, подходящие под любую); Backspace на пустом поле убирает последнюю метку, либо жмите ✕ на конкретной. Чтобы вернуться к просмотру по периоду, очистите поиск. Работы, которых нет в расширенном персонале HireTrack, только перечисляются в подсказке.",
       },
       { term: "Группировка", desc: "Пересортировывает и подписывает список работ по выбранному полю." },
+      {
+        term: "Сортировка",
+        desc:
+          "«По дате» — порядок как приходит из HireTrack. «Горячие сверху» — сначала уже подтверждённые работы, затем Запрос/Бронь от самого высокого градусника к самому низкому (при равенстве — по дате). Работает, когда группировка выключена; выбор запоминается в браузере.",
+      },
+    ],
+  },
+  {
+    title: "Градусник (приоритет работ)",
+    items: [
+      {
+        term: "Число в цветном значке рядом со статусом (0–10)",
+        desc:
+          "Ориентир для логистов: насколько вероятно, что работа в статусе Запрос или Бронь состоится. 0 — холодно (вряд ли будет), 10 — горячо (почти наверняка). Синий значок 0–3, жёлтый 4–6, красный 7–10. Нужен, чтобы понять, кому из многих работ отдавать людей в первую очередь, а какие можно пока придержать. Это оценка по истории HireTrack, а не обещание: ближе к дате она точнее, чем за месяц.",
+      },
+      {
+        term: "Подсказка при наведении на значок",
+        desc:
+          "Показывает оценку в процентах и главные причины: «+» повышает, «−» понижает (например: клиент подтверждал 8 из 10 прошлых работ; последнее КП 40 дн. назад; пока только «Запрос»). Считается из статуса, срока до события, давности КП и последнего изменения статуса, типа работы и прошлых работ этого клиента. Менеджер, скидка и сумма в оценке не участвуют, назначенные в Crew Bookings люди — тоже.",
+      },
+      {
+        term: "Как обновляется модель градусника",
+        get desc() {
+          return heatModelNote();
+        },
+      },
+      {
+        term: "Нет значка",
+        desc:
+          "У работ со статусом Подтверждено/В работе градусника нет — они уже состоялись. Нет значка и у Запроса/Брони, если оценку не удалось посчитать (список при этом работает как обычно).",
+      },
     ],
   },
   {
     title: "Строка работы (Job)",
     items: [
       { term: "+ / −", desc: "Разворачивает/сворачивает работу до фаз и позиций. При разворачивании подгружается детальная информация по этой работе и дальше сама обновляется каждые ~25 сек, пока строка раскрыта." },
+      { term: "Salesperson (колонка справа от названия)", desc: "Чей это проект: менеджер, указанный в поле SalesPerson работы в HireTrack (например «А. Сажин»). Раньше здесь был Crew Boss — колонка убрана, так как больше не нужна." },
+      { term: "Строка с датами сверху", desc: "Закреплена: при прокрутке списка вниз даты всегда остаются на виду. Длинные названия работ переносятся на несколько строк целиком, без обрезания многоточием." },
+      {
+        term: "⚠ рядом со статусом (персонал вне дат работы)",
+        desc:
+          "Дни персонала на 3 и более дня выходят за даты самой работы (1–2 дня на монтаж/демонтаж — норма и не отмечаются). Чаще всего так бывает, когда даты работы изменили уже после создания персонала: HireTrack смены при этом не переносит. Наведите на значок — увидите даты работы и персонала. В такой строке светлый пунктирный бар показывает даты самой работы, фиолетовый — дни персонала. Даты в HireTrack страница сама не меняет — их правят вручную в самой работе и в фазе персонала.",
+      },
       { term: "Цветной бар в строке работы", desc: "Показывает реальный диапазон дат по crew-активности (Crew_header/CrewActivities), а не Due Out/Due Back самой работы — эти поля в HireTrack не всегда совпадают с фактическим графиком." },
       {
         term: "⇩ XLS (в строке работы, справа от названия)",

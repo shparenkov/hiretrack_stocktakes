@@ -5,6 +5,7 @@ import {
   getCrewCandidates,
   getCrewJobDetail,
   getCrewJobEquipment,
+  searchCrewJobs,
 } from '../services/hiretrack-crew-read';
 import { crewEquipmentFileName, renderCrewEquipmentXlsx } from '../services/crew-equipment-xlsx';
 import {
@@ -78,6 +79,23 @@ crewBookingsRouter.get('/data', async (req: Request, res: Response) => {
   try {
     const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
     const data = await getCrewBookingsData({ windowStart, windowEnd, forceRefresh });
+    res.json(data);
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : String(error) });
+  }
+});
+
+// Global search by job number / title - independent of the date window and
+// the status filter. GET /search?term=7675&term=Звери (repeat `term`).
+crewBookingsRouter.get('/search', async (req: Request, res: Response) => {
+  const raw = req.query.term;
+  const terms = (Array.isArray(raw) ? raw : raw === undefined ? [] : [raw])
+    .filter((t): t is string => typeof t === 'string')
+    .map((t) => t.trim().slice(0, 80))
+    .filter((t) => t.length > 0)
+    .slice(0, 8);
+  try {
+    const data = await searchCrewJobs(terms);
     res.json(data);
   } catch (error) {
     res.status(502).json({ error: error instanceof Error ? error.message : String(error) });
