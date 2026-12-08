@@ -579,7 +579,13 @@ def read_job_detail(cursor, job_ref):
         dates = [a.ActivityDate for a in acts]
         p_start, p_end = min(dates), max(dates)
         span = (p_end - p_start).days + 1
-        date_index = {a.ActivityDate: i for i, a in enumerate(acts)}
+        # Calendar offset from the phase start, NOT the activity's ordinal:
+        # an area can have no CrewActivities row for some dates (days deleted
+        # in HT, e.g. 7619: 15-19.12 missing), and the frontend places
+        # qtyPerDay[i] at phase.start + i days. The ordinal (enumerate)
+        # shifted every shift after a gap earlier by the number of missing
+        # days (2026-12-08, project 7619: 20.12 shown at 15.12).
+        date_index = {a.ActivityDate: (a.ActivityDate - p_start).days for a in acts}
         act_date_by_id = {a.IDX: a.ActivityDate for a in acts}
 
         positions_out = []

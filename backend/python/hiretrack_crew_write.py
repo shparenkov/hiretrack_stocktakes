@@ -195,28 +195,62 @@ def assign_position(cursor, params):
         shift_status = SHIFT_STATUS_BOOKED
         offer_status = OFFER_STATUS_BOOKED
         order_status = 1
-        # A second row for this position going to OfferStatus=7 while
-        # another is still 7 makes trCrewPositionOffersBEFORE SIGNAL an
-        # error ("Crew already booked for this position...") - cancel any
-        # existing booked offer first, matching the real cancel-then-insert
-        # pattern seen in production data.
-        cursor.execute(
-            "UPDATE CrewPositionOffers SET OfferStatus = ? WHERE xPosition = ? AND OfferStatus = ?",
-            OFFER_STATUS_CANCELLED,
-            target_position,
-            OFFER_STATUS_BOOKED,
-        )
     else:
         shift_status = SHIFT_STATUS_PENCILLED
         offer_status = OFFER_STATUS_PENCILLED
         order_status = 0
 
+    # A position holds ONE person. Any active (Pencilled/Booked) offer of
+    # SOMEONE ELSE on this position is cancelled first - this also covers
+    # the trigger rule: trCrewPositionOffersBEFORE SIGNALs "Crew already
+    # booked for this position..." if a second row of the position goes to
+    # OfferStatus=7 while another row is still 7.
     cursor.execute(
-        "INSERT INTO CrewPositionOffers (xPosition, xPerson, OfferStatus, OfferStatusDate) VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
+        "UPDATE CrewPositionOffers SET OfferStatus = ? "
+        "WHERE xPosition = ? AND xPerson <> ? AND (OfferStatus = ? OR OfferStatus = ?)",
+        OFFER_STATUS_CANCELLED,
         target_position,
         person.NameCounter,
-        offer_status,
+        OFFER_STATUS_PENCILLED,
+        OFFER_STATUS_BOOKED,
     )
+
+    # The SAME person's existing active offer must be UPDATED in place (this
+    # is what the NX client does when Pencilled -> Booked). INSERTing a
+    # second row next to it (the old behaviour) left a stale Pencilled row
+    # beside the new Booked one: NX's position dialog then showed Pencilled
+    # and refused "Set as Booked" with the trigger's double-booking error
+    # (project 7515, 2026-12-08; 69 such pairs were found in the DB).
+    # "Existing" = any NOT-cancelled row of this person on this position,
+    # including Shortlisted/Contacted/Unavailable/Available/Rejected rows
+    # created by the NX crewing workflow before the booking: leaving such a
+    # row next to a new Booked one causes the same NX error as a stale
+    # Pencilled row (NX updates that one row, whatever its status).
+    cursor.execute(
+        "SELECT IDX FROM CrewPositionOffers "
+        "WHERE xPosition = ? AND xPerson = ? AND OfferStatus <> ? ORDER BY IDX DESC",
+        target_position,
+        person.NameCounter,
+        OFFER_STATUS_CANCELLED,
+    )
+    existing = [r.IDX for r in cursor.fetchall()]
+    if existing:
+        keep, extras = existing[0], existing[1:]
+        # extras first (cancelling never trips the double-booking check)
+        for idx in extras:
+            cursor.execute("UPDATE CrewPositionOffers SET OfferStatus = ? WHERE IDX = ?", OFFER_STATUS_CANCELLED, idx)
+        cursor.execute(
+            "UPDATE CrewPositionOffers SET OfferStatus = ?, OfferStatusDate = CURRENT_TIMESTAMP WHERE IDX = ?",
+            offer_status,
+            keep,
+        )
+    else:
+        cursor.execute(
+            "INSERT INTO CrewPositionOffers (xPosition, xPerson, OfferStatus, OfferStatusDate) VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
+            target_position,
+            person.NameCounter,
+            offer_status,
+        )
 
     cursor.execute(
         "UPDATE CrewPositions SET xPerson = ?, Status = ?, OrderStatus = ?, LowestShiftStatus = ? WHERE IDX = ?",
