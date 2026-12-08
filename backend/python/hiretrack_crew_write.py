@@ -90,6 +90,35 @@ def check_not_stale(cursor, position_id, expected_status, expected_assignee):
     return current_status, current_assignee
 
 
+def count_ordered_shifts(cursor, position_id):
+    # Live (not Cancelled) shifts of the position that already have purchase
+    # orders raised: TShiftOrderStatus 1 sosPartial, 2 sosFullfilled, 3 sosOver,
+    # 4 sosMisaligned. The &0xFF mask is needed because ODBC reads of these
+    # byte/enum columns can carry junk in the upper bits.
+    cursor.execute("SELECT OrderStatus, BookingState FROM CrewShifts WHERE xPosition = ?", position_id)
+    return sum(
+        1
+        for r in cursor.fetchall()
+        if (r.OrderStatus or 0) & 0xFF in (1, 2, 3, 4) and (r.BookingState or 0) & 0xFF != 2
+    )
+
+
+def refuse_if_ordered(cursor, position_id, action):
+    # HireTrack's manual (Enhanced Crewing > Swapping out a crew member /
+    # Changing a crew member with purchase orders raised): once orders exist
+    # the person can't just be swapped - the shifts are cancelled/split and
+    # the PO credited or recreated via Manage Orders / Reconcile Crew. This
+    # page has no PO handling, so changing the person here would leave the
+    # orders with the previous person (found: positions of 7183 and 7597).
+    n = count_ordered_shifts(cursor, position_id)
+    if n:
+        raise ValueError(
+            f"Нельзя {action}: на смены этой позиции уже выписаны заказы (смен: {n}). "
+            "Сначала отмените или перепишите заказ в HireTrack (Manage Orders / Reconcile Crew), "
+            "затем повторите."
+        )
+
+
 def get_position_shift_dates(cursor, position_id):
     cursor.execute(
         """
@@ -191,6 +220,18 @@ def assign_position(cursor, params):
     check_not_stale(cursor, target_position, expected_status, expected_assignee)
     person = resolve_person(cursor, person_name)
 
+    # Orders block a change of person, and also a Booked -> Pencilled step
+    # back for the same person. Re-confirming the same person with the same
+    # or a higher status stays allowed.
+    cursor.execute("SELECT xPerson, Status FROM CrewPositions WHERE IDX = ?", target_position)
+    cur_pos = cursor.fetchone()
+    cur_person = cur_pos.xPerson if cur_pos else None
+    cur_status = ((cur_pos.Status or 0) & 0xFF) if cur_pos else 0
+    if cur_person != person.NameCounter:
+        refuse_if_ordered(cursor, target_position, "назначить другого человека")
+    elif offer_status_name == "pencilled" and cur_status == SHIFT_STATUS_BOOKED:
+        refuse_if_ordered(cursor, target_position, "вернуть Booked в Pencilled")
+
     if offer_status_name == "booked":
         shift_status = SHIFT_STATUS_BOOKED
         offer_status = OFFER_STATUS_BOOKED
@@ -252,14 +293,25 @@ def assign_position(cursor, params):
             offer_status,
         )
 
-    cursor.execute(
-        "UPDATE CrewPositions SET xPerson = ?, Status = ?, OrderStatus = ?, LowestShiftStatus = ? WHERE IDX = ?",
-        person.NameCounter,
-        shift_status,
-        order_status,
-        shift_status,
-        target_position,
-    )
+    if count_ordered_shifts(cursor, target_position):
+        # Re-confirming the same person on an already ordered position:
+        # leave the position's OrderStatus (fulfilled/outstanding) alone.
+        cursor.execute(
+            "UPDATE CrewPositions SET xPerson = ?, Status = ?, LowestShiftStatus = ? WHERE IDX = ?",
+            person.NameCounter,
+            shift_status,
+            shift_status,
+            target_position,
+        )
+    else:
+        cursor.execute(
+            "UPDATE CrewPositions SET xPerson = ?, Status = ?, OrderStatus = ?, LowestShiftStatus = ? WHERE IDX = ?",
+            person.NameCounter,
+            shift_status,
+            order_status,
+            shift_status,
+            target_position,
+        )
     cursor.execute("UPDATE CrewShifts SET Status = ? WHERE xPosition = ?", shift_status, target_position)
 
     shift_dates = get_position_shift_dates(cursor, target_position)
@@ -282,6 +334,7 @@ def unassign_position(cursor, params):
     target_position = int(position_id)
 
     check_not_stale(cursor, target_position, expected_status, expected_assignee)
+    refuse_if_ordered(cursor, target_position, "снять человека")
 
     cursor.execute(
         "UPDATE CrewPositionOffers SET OfferStatus = ? WHERE xPosition = ? AND (OfferStatus = ? OR OfferStatus = ?)",
