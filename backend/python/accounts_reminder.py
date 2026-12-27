@@ -10,7 +10,9 @@ Usage (config: accounts_reminder.config.json next to this file, or --config PATH
 
 Config keys: dsn, smtp_host, smtp_port, smtp_security ("ssl"|"starttls"), smtp_user, smtp_password, from_addr,
 bcc (list), test_to, days (default 7: what counts as "last week"), since (YYYY-MM-DD, backlog start, default 2026-01-01),
-fallback_to (gets projects whose manager has no e-mail, default = first bcc).
+fallback_to (gets projects whose manager has no e-mail, default = first bcc),
+attachments (list, default ["pdf", "xlsx"]: which files go with each mail).
+Excel needs openpyxl: pip install --target ./lib openpyxl (same private lib folder as reportlab).
 """
 import argparse
 import datetime as dt
@@ -182,7 +184,7 @@ def build_html(g, title, days, owner_name=None):
         else:
             old30 = sum(1 for r in g["older"] if (dt.datetime.now() - r["due"]).days > 30)
             body += ("<p><strong style=\"color:#c0392b;\">%s.</strong><br/>Из них старше 30 дней: %d. "
-                     "Полный список — в приложенном PDF.</p>" % (head, old30))
+                     "Полный список — в приложенных файлах (PDF и Excel).</p>" % (head, old30))
     return PAGE.format(title=html.escape(title), content=body)
 
 
@@ -334,7 +336,7 @@ def build_digest_pdf(groups, title, days):
 
 
 def build_digest_html(groups, days):
-    body = "<p>Добрый день! Недельная сводка по счетам — все менеджеры, подробный список в приложенном PDF.</p><table cellpadding=\"6\" cellspacing=\"0\" style=\"border-collapse:collapse;font-size:14px;\">"
+    body = "<p>Добрый день! Недельная сводка по счетам — все менеджеры, подробный список в приложенных файлах (PDF и Excel).</p><table cellpadding=\"6\" cellspacing=\"0\" style=\"border-collapse:collapse;font-size:14px;\">"
     body += "<tr style=\"background:#eeeeee;\"><th align=\"left\">Менеджер</th><th>За %d дн.</th><th>Хвост</th><th>> 30 дн.</th></tr>" % days
     now = dt.datetime.now()
     t = [0, 0, 0]
@@ -347,7 +349,106 @@ def build_digest_html(groups, days):
     return PAGE.format(title="Сводка по счетам", content=body)
 
 
-def build_message(cfg, to_addr, subject, html_body, bcc, pdf=None, pdf_name="invoices.pdf"):
+def _xlsx_sheet(ws, items, with_manager):
+    """items = [(manager_label, period 'За неделю'|'Хвост', row)]. Numbers are real numbers (sortable, summable)."""
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    now = dt.datetime.now()
+    head = (["Менеджер"] if with_manager else []) + ["Проект", "Название", "Отправка", "Дней", "Период", "Что не так",
+                                                    "Смета, руб.", "Инвойс, руб.", "Разница, руб."]
+    ws.append(head)
+    hfill = PatternFill("solid", fgColor="EEEEEE")
+    for c in ws[1]:
+        c.font = Font(bold=True)
+        c.fill = hfill
+        c.alignment = Alignment(vertical="center", wrap_text=True)
+    off = 1 if with_manager else 0
+    red, green = Font(color="C0392B", bold=True), Font(color="27AE60", bold=True)
+    for label, period, r in items:
+        n = (now - r["due"]).days
+        diff = r["inv"] - r["est"]
+        ws.append(([label] if with_manager else []) + [
+            r["ref"], r["title"], r["due"], n, period, "Нет инвойса" if r["kind"] == "no_invoice" else "Не сходится",
+            round(r["est"]), round(r["inv"]), round(diff)])
+        i = ws.max_row
+        ws.cell(i, 3 + off).number_format = "DD.MM.YYYY"
+        for col in (7 + off, 8 + off, 9 + off):
+            ws.cell(i, col).number_format = '#,##0;[Red]-#,##0'
+        ws.cell(i, 9 + off).font = red if diff < 0 else green if diff > 0 else Font()
+        if n > 30:
+            ws.cell(i, 4 + off).font = red
+    last = ws.max_row
+    widths = ([26] if with_manager else []) + [10, 48, 12, 7, 12, 14, 14, 14, 14]
+    for k, w in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(k)].width = w
+    ws.freeze_panes = "A2"
+    if last > 1:
+        ws.auto_filter.ref = "A1:%s%d" % (get_column_letter(len(head)), last)
+        # totals follow the filter (SUBTOTAL 109 ignores rows hidden by it)
+        ws.cell(last + 2, 6 + off, "Итого по видимым строкам").font = Font(bold=True)
+        for col in (7 + off, 8 + off, 9 + off):
+            L = get_column_letter(col)
+            c = ws.cell(last + 2, col, "=SUBTOTAL(109,%s2:%s%d)" % (L, L, last))
+            c.font = Font(bold=True)
+            c.number_format = '#,##0;[Red]-#,##0'
+
+
+def build_xlsx(g, days):
+    """Manager's workbook: one sheet, this week + backlog, filterable."""
+    sys.path.insert(0, os.path.join(HERE, "lib"))
+    import io
+    from openpyxl import Workbook
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Проекты"
+    items = [("", "За неделю", r) for r in g["recent"]] + [("", "Хвост", r) for r in g["older"]]
+    _xlsx_sheet(ws, items, False)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def build_digest_xlsx(groups, days):
+    """Heads' workbook: sheet 'Сводка' per manager + sheet 'Все проекты' (filter by manager, period, status)."""
+    sys.path.insert(0, os.path.join(HERE, "lib"))
+    import io
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    now = dt.datetime.now()
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Сводка"
+    ws.append(["Менеджер", "За %d дн." % days, "Хвост", "из них > 30 дн.", "Недовыставлено, руб."])
+    for c in ws[1]:
+        c.font = Font(bold=True)
+        c.fill = PatternFill("solid", fgColor="EEEEEE")
+        c.alignment = Alignment(wrap_text=True, vertical="center")
+    for label, g in groups:
+        rows = g["recent"] + g["older"]
+        ws.append([label, len(g["recent"]), len(g["older"]), sum(1 for r in g["older"] if (now - r["due"]).days > 30),
+                   round(sum(r["est"] - r["inv"] for r in rows))])
+    n = ws.max_row
+    ws.append(["Итого"] + ["=SUM(%s2:%s%d)" % (L, L, n) for L in "BCDE"])
+    for c in ws[ws.max_row]:
+        c.font = Font(bold=True)
+    for i in range(2, ws.max_row + 1):
+        ws.cell(i, 5).number_format = '#,##0;[Red]-#,##0'
+    for L, w in zip("ABCDE", (36, 12, 10, 16, 20)):
+        ws.column_dimensions[L].width = w
+    ws.freeze_panes = "A2"
+    items = []
+    for label, g in groups:
+        items += [(label, "За неделю", r) for r in g["recent"]] + [(label, "Хвост", r) for r in g["older"]]
+    _xlsx_sheet(wb.create_sheet("Все проекты"), items, True)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+XLSX_MIME = ("application", "vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+def build_message(cfg, to_addr, subject, html_body, bcc, pdf=None, pdf_name="invoices.pdf", xlsx=None, xlsx_name="invoices.xlsx"):
     msg = EmailMessage()
     msg["From"] = cfg["from_addr"]
     msg["To"] = to_addr
@@ -360,6 +461,8 @@ def build_message(cfg, to_addr, subject, html_body, bcc, pdf=None, pdf_name="inv
     msg.add_alternative(html_body, subtype="html")
     if pdf:
         msg.add_attachment(pdf, maintype="application", subtype="pdf", filename=pdf_name)
+    if xlsx:
+        msg.add_attachment(xlsx, maintype=XLSX_MIME[0], subtype=XLSX_MIME[1], filename=xlsx_name)
     return msg
 
 
@@ -389,6 +492,7 @@ def main():
     subject = "Напоминание проверить инвойсы за " + period
 
     days = int(cfg.get("days", 7))
+    fmts = [x.lower() for x in cfg.get("attachments", ["pdf", "xlsx"])]   # which files go with the mail
     rows = fetch_rows(cfg)
     grouped, no_email = group_by_manager(rows, days)
     print("rows=%d, managers=%d, without_email=%d" % (len(rows), len(grouped), len(no_email)))
@@ -418,8 +522,10 @@ def main():
     def send_digest(smtp):
         to = [cfg["test_to"]] if args.test else digest_to
         subj = ("[TEST digest] " if args.test else "") + "Сводка по счетам: все менеджеры за " + period
+        stem = "invoices_summary_%s" % today.strftime("%Y-%m-%d")
         msg = build_message(cfg, ", ".join(to), subj, build_digest_html(groups, days), [],
-                            build_digest_pdf(groups, subj, days), "invoices_summary_%s.pdf" % today.strftime("%Y-%m-%d"))
+                            build_digest_pdf(groups, subj, days) if "pdf" in fmts else None, stem + ".pdf",
+                            build_digest_xlsx(groups, days) if "xlsx" in fmts else None, stem + ".xlsx")
         smtp.send_message(msg, to_addrs=to)
         print("  digest sent to %s" % ", ".join(to))
 
@@ -438,11 +544,15 @@ def main():
                 f.write(build_html(g, subject, days, owner))
             with open(fn[:-5] + ".pdf", "wb") as f:
                 f.write(build_pdf(g, subject, days, owner))
-            print("  %s: recent=%d older=%d -> %s (+pdf)" % (email, len(g["recent"]), len(g["older"]), fn))
+            with open(fn[:-5] + ".xlsx", "wb") as f:
+                f.write(build_xlsx(g, days))
+            print("  %s: recent=%d older=%d -> %s (+pdf, +xlsx)" % (email, len(g["recent"]), len(g["older"]), fn))
         if digest_to or args.digest_only:
             with open(os.path.join(out, "_digest.pdf"), "wb") as f:
                 f.write(build_digest_pdf(groups, subject, days))
-            print("  digest -> out/_digest.pdf")
+            with open(os.path.join(out, "_digest.xlsx"), "wb") as f:
+                f.write(build_digest_xlsx(groups, days))
+            print("  digest -> out/_digest.pdf, out/_digest.xlsx")
         return 0
 
     if not letters and not (digest_to or args.digest_only):
@@ -457,8 +567,10 @@ def main():
                 to, subj, bcc = cfg["test_to"], "[TEST -> %s] %s" % (email, subject), []
             else:
                 to, subj, bcc = email, subject, cfg.get("bcc", [])
-            fname = "invoices_%s.pdf" % today.strftime("%Y-%m-%d")
-            msg = build_message(cfg, to, subj, build_html(g, subject, days, owner), bcc, build_pdf(g, subject, days, owner), fname)
+            stem = "invoices_%s" % today.strftime("%Y-%m-%d")
+            msg = build_message(cfg, to, subj, build_html(g, subject, days, owner), bcc,
+                                build_pdf(g, subject, days, owner) if "pdf" in fmts else None, stem + ".pdf",
+                                build_xlsx(g, days) if "xlsx" in fmts else None, stem + ".xlsx")
             smtp.send_message(msg, to_addrs=[to] + list(bcc))
             sent += 1
             print("  sent to %s (recent=%d older=%d)%s" % (to, len(g["recent"]), len(g["older"]), " [test for %s]" % email if args.test else ""))
