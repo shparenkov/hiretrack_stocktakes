@@ -7,6 +7,7 @@ This worker polls Trigger_logs, enriches each event from ServData/Item/Hetype/Eq
   logged    -> one-line chat message from the Hiretrack bot: item + who added it (mentioned as a Bitrix user)
   activated -> an ordinary Bitrix task (full details in its description) + one-line chat message with the task link
   closed    -> one-line chat message
+  text edits -> (no trigger: the worker notices them) the description of the Bitrix task is rewritten and a comment is added
 Chat texts are deliberately SHORT (user feedback 2026-12-06: people stop reading long messages).
 Reads the DB only (SELECT). Writes only to Bitrix and to its own state file.
 
@@ -38,6 +39,8 @@ CLI: --once (single pass, default is a loop), --backfill (first run: start from 
 Cyrillic never goes to the console: it is written to the log file (utf-8).
 """
 import datetime
+import hashlib
+import html
 import json
 import os
 import re
@@ -55,6 +58,7 @@ EVENTS = {  # QBE name written by install_on_claude_test.py -> event id
 }
 MAX_ATTEMPTS = 5
 SLICE = 200
+NOTES_DEEP_SEC = 300   # full text comparison of every open repair at least this often (the cheap signature runs every pass)
 
 
 def _norm_guid(value):
@@ -288,11 +292,12 @@ def repair_details(cur, record_no, event):
                 if j:
                     d["salesperson"] = j[0]["SalesPerson"]
                     d["job"] = ("%s %s" % ((j[0]["Job_Ref"] or "").strip(), (j[0]["Job_Title"] or "").strip())).strip()
-    # fault text: while only logged it lives in Sort.Notes, after check-in SetRepairActive copies it to ServData.Notes
-    fault = read_clob(cur, "ServData", "Notes", "Recordno", record_no)
-    if not fault and sd["xRepairLineRef"]:
-        fault = read_clob(cur, "Sort", "Notes", "Lineref", sd["xRepairLineRef"])
-    d["fault"] = fault
+    # fault text lives in ServData.Notes AND Sort.Notes. People edit the Sort line (prod 1966: Sort.Notes is the corrected
+    # text, ServData.Notes the stale first one), tickets/QBE 157 fill ServData.Notes -> the non-empty Sort text wins.
+    sd_text = read_clob(cur, "ServData", "Notes", "Recordno", record_no)
+    so_text = read_clob(cur, "Sort", "Notes", "Lineref", sd["xRepairLineRef"]) if sd["xRepairLineRef"] else ""
+    d["sdNotes"], d["soNotes"], d["line"] = sd_text, so_text, sd["xRepairLineRef"]
+    d["fault"] = so_text or sd_text
     # who added it: a repair added straight in the NX client has no xReportedBy -> the HT user who last touched its Sort line
     d["addedBy"] = d["reportedBy"]
     if not d["addedBy"] and sd["xRepairLineRef"]:
@@ -452,6 +457,7 @@ def handle(cfg, cur, state, event, rec_no):
         key = str(rec_no)
         if key not in tasks:
             tasks[key] = create_task(cfg, "Ремонт: " + what, "\n".join(describe(d)), assignees, auditors)
+            state.setdefault("notes", {})[key] = {"sd": _h(d["sdNotes"]), "so": _h(d["soNotes"]), "text": _h(d["fault"]), "sig": "", "deep": 0}
         made = tasks.get(key) or []
         text = ("Оборудование с проекта %s принято в ремонт: %s." % (project, what)) if project else ("Оборудование принято в ремонт: %s." % what)
         who = resolve_reporter(cfg, cur, d["addedBy"])
@@ -468,6 +474,136 @@ def handle(cfg, cur, state, event, rec_no):
         if task_id:
             text += " Закрыта {TASK}"
         send_chat(cfg, text, people, task_id)
+
+
+# ---------------------------------------------------------------- description edits
+def _h(text):
+    return hashlib.md5((text or "").strip().encode("utf-8")).hexdigest()
+
+
+def _flat(text):
+    """Comparable form of a text: no BB-code/HTML tags and entities, one-space whitespace, lower case."""
+    t = re.sub(r"\[/?[a-z]+[^\]]*\]|<[^>]+>", " ", html.unescape(text or ""), flags=re.I)
+    return re.sub(r"\s+", " ", t).strip().lower()
+
+
+def _task_info(cfg, tid):
+    """-> Bitrix task dict, or None when it is gone / not visible (then there is nothing to update)."""
+    try:
+        res = bitrix(cfg, "tasks.task.get", {"taskId": tid, "select": ["ID", "STATUS", "DESCRIPTION"]})
+    except RuntimeError as exc:
+        if "not found" in str(exc).lower() or "access denied" in str(exc).lower():
+            return None
+        raise
+    return (res or {}).get("task") or None
+
+
+def task_has_text(cfg, made, fault):
+    """True when nothing needs to be done: every live task of the repair already shows the text (or is completed/gone)."""
+    for m in made:
+        if not m.get("taskId"):
+            continue
+        task = _task_info(cfg, m["taskId"])
+        if not task or str(task.get("status")) in ("5", "6"):
+            continue
+        if _flat(fault) not in _flat(task.get("description")):
+            return False
+    return True
+
+
+def push_description(cfg, cur, rec_no, made, fault, by_sort, comment=True):
+    """Rewrite the task description with the new fault text and add a comment (the comment is what notifies the people).
+    comment=False: silent catch-up of tasks created before the watcher existed (no burst of notifications)."""
+    with_comment = comment
+    d = repair_details(cur, rec_no, "updated")
+    if d is None:
+        return
+    d["fault"] = fault
+    description = "\n".join(describe(d))
+    editor = ""
+    if by_sort and d.get("line"):
+        s = q(cur, "SELECT xLastModifiedBy FROM Sort WHERE Lineref = ?", d["line"])
+        if s and s[0]["xLastModifiedBy"]:
+            u = q(cur, "SELECT UserName FROM Users WHERE UID = ?", s[0]["xLastModifiedBy"])
+            editor = (u[0]["UserName"] or "").strip() if u else ""
+    comment_text = "Описание ремонта изменено в HireTrack%s:\n%s" % ((" (изменил: %s)" % editor) if editor else "", fault or "не указано")
+    for m in made:
+        tid = m.get("taskId")
+        if not tid:
+            continue
+        if cfg.dry_run:
+            log(cfg, "DRY update description of task %s: %s" % (tid, (fault or "")[:120].replace("\n", " | ")))
+            continue
+        task = _task_info(cfg, tid)
+        if not task or str(task.get("status")) in ("5", "6"):
+            log(cfg, "task %s is gone or completed, description not updated" % tid)
+            continue
+        bitrix(cfg, "tasks.task.update", {"taskId": tid, "fields": {"DESCRIPTION": description}})
+        if with_comment:
+            try:
+                bitrix(cfg, "task.commentitem.add", {"TASKID": tid, "FIELDS": {"POST_MESSAGE": comment_text}})
+            except RuntimeError as exc:  # the comment is a courtesy: the description is already updated
+                log(cfg, "comment on task %s failed: %s" % (tid, exc))
+        log(cfg, "description of task %s updated (repair %s)" % (tid, rec_no))
+
+
+def sync_descriptions(cfg, cur, state):
+    """HireTrack has no trigger for text edits and the Sort table cannot get one without exclusive access, so the worker watches
+    the open repairs that have a task: Sort.LastModified + both Notes lengths are a cheap signature (one query per pass); on a
+    change - and for every repair every NOTES_DEEP_SEC - the two texts are compared by hash.  An edited text goes to the task.
+    A repair that has a task from before this watcher existed is reconciled once against the text the Bitrix task shows."""
+    tasks = state.get("tasks") or {}
+    notes = state.setdefault("notes", {})
+    ids = [int(k) for k, made in tasks.items() if any(m.get("taskId") for m in (made or []))]
+    if not ids:
+        return 0
+    rows = []
+    for i in range(0, len(ids), 100):
+        chunk = ",".join(str(x) for x in ids[i:i + 100])
+        rows += q(cur, "SELECT SD.Recordno, SD.xRepairLineRef, CHAR_LENGTH(SD.Notes) AS sdn, S.LastModified, CHAR_LENGTH(S.Notes) AS son "
+                       "FROM ServData SD LEFT JOIN Sort S ON S.Lineref = SD.xRepairLineRef "
+                       "WHERE SD.CompletedDate IS NULL AND SD.Recordno IN (%s)" % chunk)
+    now, pushed, dirty = time.time(), 0, False
+    for r in rows:
+        key = str(r["Recordno"])
+        sig = "%s|%s|%s" % (r["LastModified"], r["sdn"], r["son"])
+        ent = notes.get(key)
+        if ent and ent.get("sig") == sig and now - ent.get("deep", 0) < NOTES_DEEP_SEC:
+            continue
+        sd = read_clob(cur, "ServData", "Notes", "Recordno", r["Recordno"])
+        so = read_clob(cur, "Sort", "Notes", "Lineref", r["xRepairLineRef"]) if r["xRepairLineRef"] else ""
+        made = tasks.get(key) or []
+        dirty = True
+        try:
+            if ent is None:  # task from before the watcher: compare once with what the Bitrix task shows
+                fault = so or sd
+                if fault and not task_has_text(cfg, made, fault):
+                    push_description(cfg, cur, r["Recordno"], made, fault, by_sort=False, comment=False)
+                    pushed += 1
+                notes[key] = {"sd": _h(sd), "so": _h(so), "text": _h(fault), "sig": sig, "deep": now}
+            else:
+                new = None
+                if so and _h(so) != ent["so"]:   # an emptied Sort.Notes is the check-in copy to ServData, not an edit
+                    new, by_sort = so, True
+                elif sd and _h(sd) != ent["sd"]:
+                    new, by_sort = sd, False
+                if new is not None and _h(new) != ent["text"]:
+                    push_description(cfg, cur, r["Recordno"], made, new, by_sort)
+                    pushed += 1
+                    ent["text"] = _h(new)
+                ent.update({"sd": _h(sd), "so": _h(so), "sig": sig, "deep": now})
+        except Exception as exc:  # noqa: BLE001 - leave the entry untouched, so the next pass retries
+            fails = state.setdefault("notes_fail", {})
+            fails[key] = fails.get(key, 0) + 1
+            log(cfg, "description sync failed for repair %s (attempt %d): %s" % (key, fails[key], exc))
+            if fails[key] >= MAX_ATTEMPTS and ent is not None:   # stop hammering Bitrix: accept the current text as seen
+                ent.update({"sd": _h(sd), "so": _h(so), "sig": sig, "deep": now})
+                fails.pop(key, None)
+        else:
+            state.get("notes_fail", {}).pop(key, None)
+    if dirty:
+        save_state(cfg, state)
+    return pushed
 
 
 # ---------------------------------------------------------------- main loop
@@ -510,6 +646,10 @@ def run_once(cfg, backfill=False):
             save_state(cfg, state)
             log(cfg, "done idx=%s event=%s rec=%s%s" % (idx, event, rec_no, " (dry-run)" if cfg.dry_run else ""))
             done += 1
+        try:
+            sync_descriptions(cfg, cur, state)
+        except Exception as exc:  # noqa: BLE001 - text sync must never stop the event loop
+            log(cfg, "description sync pass failed: %s" % exc)
         return done
     finally:
         conn.close()

@@ -45,6 +45,26 @@ try:
     res["steps"].append(["logged -> worker", w.run_once(cfg)])
     cur.execute("CALL SetRepairActive(%d,%d)" % (line, c["Itemref"]))
     res["steps"].append(["activated -> worker", w.run_once(cfg)])
+    # description edits after the task exists: Sort.Notes (what people edit), then ServData.Notes, then no change at all
+    def pushes():
+        try: return open(cfg.log_path, encoding="utf-8").read().count("description of task")
+        except FileNotFoundError: return 0
+    def task_text():
+        st1 = json.load(open(cfg.state_path, encoding="utf-8"))
+        tid = [m["taskId"] for made in (st1.get("tasks") or {}).values() for m in made if m.get("taskId")][0]
+        return (w.bitrix(cfg, "tasks.task.get", {"taskId": tid, "select": ["ID", "DESCRIPTION"]}) or {}).get("task", {}).get("description", "")
+    if MODE == "live":
+        p0 = pushes()
+        cur.execute("UPDATE Sort SET Notes = ?, LastModified = CURRENT_TIMESTAMP WHERE Lineref = ?", "TEST edit one: cable is also bent near the plug", line)
+        w.run_once(cfg)
+        res["edit_sort"] = {"pushed": pushes() - p0, "task_has_text": "edit one" in task_text()}
+        p1 = pushes()
+        cur.execute("UPDATE ServData SET Notes = ? WHERE Recordno = ?", "TEST edit two: also dusty inside", rec)
+        w.run_once(cfg)
+        res["edit_servdata"] = {"pushed": pushes() - p1, "task_has_text": "edit two" in task_text()}
+        p2 = pushes()
+        w.run_once(cfg)
+        res["no_change_pushed"] = pushes() - p2
     cur.execute("UPDATE ServData SET CompletedDate = CURRENT_TIMESTAMP, RepairAction = 1, xRepairLineRef = NULL WHERE Recordno = ?", rec)
     res["steps"].append(["closed -> worker", w.run_once(cfg)])
     if MODE == "live":  # the Bitrix task made on "activated" must now be completed (STATUS 5)
